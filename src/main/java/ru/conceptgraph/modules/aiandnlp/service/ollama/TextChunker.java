@@ -20,6 +20,7 @@ public final class TextChunker {
      * @param maxWords примерно столько слов в куске; абзац длиннее режется по пробелам
      */
     public static List<Chunk> split(String text, int maxWords) {
+        if (maxWords < 1) throw new IllegalArgumentException("maxWords должен быть положительным");
         List<Chunk> chunks = new ArrayList<>();
         if (text == null || text.isBlank()) {
             return chunks;
@@ -42,13 +43,14 @@ public final class TextChunker {
             if (paragraphWords > maxWords) {
                 // один огромный абзац: режем его по словам
                 int cut = i;
-                while (countWords(text, cut, paragraphEnd) > maxWords) {
+                while (paragraphWords > maxWords) {
+                    paragraphWords -= maxWords;
                     int next = afterWords(text, cut, maxWords);
                     chunks.add(new Chunk(chunkStart, next));
                     chunkStart = next;
                     cut = next;
                 }
-                words = countWords(text, cut, paragraphEnd);
+                words = paragraphWords;
             } else {
                 words += paragraphWords;
             }

@@ -64,17 +64,26 @@ public class SemanticGraphEngine {
     private static final Pattern LINK = Pattern.compile("\\[\\s*\"?(\\d+)\"?\\s*,\\s*\"?(\\d+)\"?\\s*(?:,\\s*([0-9.]+)\\s*)?]");
     private static final Pattern SUMMARY = Pattern.compile("\"summary\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
+    private static final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
     private final String ollamaUrl;
     private final String model;
+    private final Duration timeout;
+    private volatile Thread requesting;
     private final AtomicBoolean cancelled = new AtomicBoolean();
 
     public SemanticGraphEngine() {
         AiGraphEngine settings = new AiGraphEngine();
         this.ollamaUrl = settings.getOllamaUrl();
         this.model = settings.getModelName();
+        this.timeout = Duration.ofMinutes(3);
+    }
+
+    SemanticGraphEngine(String url, String model, Duration timeout) {
+        this.ollamaUrl = url;
+        this.model = model;
+        this.timeout = timeout;
     }
 
     public String model() {
@@ -83,6 +92,8 @@ public class SemanticGraphEngine {
 
     public void cancel() {
         cancelled.set(true);
+        var thread = requesting;
+        if (thread != null) thread.interrupt();
     }
 
     public boolean isCancelled() {
@@ -95,7 +106,7 @@ public class SemanticGraphEngine {
      * @return рёбра с весом 0..1 (как у графа Вани), или null, если отменили
      */
     public List<Edge> build(ConceptGraphPipeline.Result result, Progress progress) {
-        cancelled.set(false);
+        if (isCancelled()) return null;
         Map<Long, ConceptEntity> nodes = new HashMap<>();
         for (ConceptEntity node : result.nodes()) {
             nodes.put(node.id(), node);
@@ -131,7 +142,14 @@ public class SemanticGraphEngine {
                 try {
                     String text = result.inputs().get(doc).text().substring(start, end);
                     JsonObject answer = ask(prompt(summary, text, concepts.keySet(), i + 1, work.size()));
+                    if (isCancelled()) return null;
+                    if (!answer.has("links") || !answer.get("links").isJsonArray()) {
+                        throw new IOException("отсутствует массив links");
+                    }
                     int[] found = addLinks(answer, concepts, weights);
+                    if (found[1] == 0 && !answer.getAsJsonArray("links").isEmpty()) {
+                        throw new IOException("нет допустимых связей");
+                    }
                     if (answer.has("summary") && answer.get("summary").isJsonPrimitive()) {
                         summary = cut(answer.get("summary").getAsString(), MAX_SUMMARY_CHARS);
                     }
@@ -140,11 +158,17 @@ public class SemanticGraphEngine {
                             i + 1, work.size(), concepts.size(), found[0], found[1],
                             (System.currentTimeMillis() - t) / 1000.0));
                 } catch (Exception e) {
-                    progress.log("[Смысл] кусок " + (i + 1) + " пропущен: " + e.getMessage());
+                    if (isCancelled()) return null;
+                    if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                    String reason = e instanceof java.net.http.HttpTimeoutException ? "таймаут"
+                            : e instanceof IOException ? e.getMessage() : "некорректный ответ";
+                    throw new IllegalStateException("Ollama, часть " + (i + 1) + ": " + reason, e);
                 }
             }
             progress.chunkDone(i + 1, work.size());
         }
+        if (isCancelled()) return null;
+        if (weights.isEmpty()) throw new IllegalStateException("Ollama: нет допустимых связей для этих понятий");
         return normalize(weights);
     }
 
@@ -224,15 +248,27 @@ public class SemanticGraphEngine {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(ollamaUrl + "/api/generate"))
                 .header("Content-Type", "application/json")
-                .timeout(Duration.ofMinutes(3)) // обычный кусок — секунды; дольше — модель застряла, пропускаем
+                .timeout(timeout)
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                 .build();
-        HttpResponse<String> response = httpClient.send(request,
-                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (response.statusCode() != 200) {
-            throw new IOException("Ollama ответила " + response.statusCode() + ": " + cut(response.body(), 200));
+        HttpResponse<String> response;
+        requesting = Thread.currentThread();
+        try {
+            if (isCancelled()) throw new InterruptedException();
+            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } finally {
+            requesting = null;
         }
-        String answer = JsonParser.parseString(response.body()).getAsJsonObject().get("response").getAsString();
+        if (response.statusCode() != 200) {
+            throw new IOException("HTTP " + response.statusCode()
+                    + (response.statusCode() == 404 ? ", проверьте выбранную модель " + model : ""));
+        }
+        var bodyJson = JsonParser.parseString(response.body()).getAsJsonObject();
+        if (!bodyJson.has("response") || !bodyJson.get("response").isJsonPrimitive()) {
+            throw new IOException("отсутствует ответ модели");
+        }
+        String answer = bodyJson.get("response").getAsString();
+        if (answer.isBlank()) throw new IOException("пустой ответ");
         try {
             JsonElement parsed = JsonParser.parseString(answer);
             if (parsed.isJsonObject()) {
@@ -241,6 +277,7 @@ public class SemanticGraphEngine {
         } catch (Exception e) {
             // ответ оборвался на лимите токенов — JSON не закрыт, ниже достаём, что успела написать
         }
+        if (!answer.contains("\"links\"")) throw new IOException("некорректный ответ");
         return salvage(answer);
     }
 
@@ -326,8 +363,8 @@ public class SemanticGraphEngine {
                 if (weight != null) {
                     w = weight.getAsDouble();
                 }
-            } catch (Exception ignored) {
-                // вес не числом — оставляем средний
+            } catch (RuntimeException invalidWeight) {
+                continue;
             }
             if (Double.isNaN(w) || Double.isInfinite(w)) {
                 continue;
@@ -352,9 +389,14 @@ public class SemanticGraphEngine {
         if (text.isEmpty()) {
             return null;
         }
-        String digits = text.replaceFirst("^(\\d+).*", "$1"); // «3», «3.» и «3. Олесе» → 3
+        String digits = text.replaceFirst("^(\\d+)\\.(?:\\s+.*)?$", "$1"); // «3», «3.» и «3. Олесе» → 3
         if (!digits.isEmpty() && digits.chars().allMatch(Character::isDigit)) {
-            int number = Integer.parseInt(digits);
+            int number;
+            try {
+                number = Integer.parseInt(digits);
+            } catch (NumberFormatException e) {
+                return null;
+            }
             return number >= 1 && number <= byNumber.size() ? byNumber.get(number - 1) : null;
         }
         Long id = byName.get(text.toLowerCase(Locale.ROOT));

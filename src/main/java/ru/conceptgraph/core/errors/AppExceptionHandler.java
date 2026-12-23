@@ -14,8 +14,10 @@ public class AppExceptionHandler implements Thread.UncaughtExceptionHandler{
 
     @Override
     public void uncaughtException(Thread thread, Throwable e) {
-        log.error("Критическая неперехваченная ошибка в потоке: {}", thread.getName(), e);
-        logFailureToDB("SYSTEM_THREAD_"+ thread.getName(), e.getMessage());
+        String location = e.getStackTrace().length == 0 ? "" : " at " + e.getStackTrace()[0];
+        String reason = e.getClass().getName() + location;
+        log.error("Сбой в потоке {}: {}", thread.getName(), reason);
+        Thread.startVirtualThread(() -> logFailureToDB("SYSTEM_THREAD_" + thread.getName(), reason));
     }
 
     public void CatchTheFailure(String concept, Throwable error) {
@@ -33,7 +35,7 @@ public class AppExceptionHandler implements Thread.UncaughtExceptionHandler{
             pstmt.setString(2, truncate(error, 1000));
             pstmt.executeUpdate();
         } catch (SQLException e) {
-            log.error("КРИТИЧЕСКИЙ СБОЙ: Не удалось записать лог ошибки в PostgreSQL!", e);
+            log.error("Не удалось записать ошибку в PostgreSQL. SQLState {}", e.getSQLState());
         }
     }
 

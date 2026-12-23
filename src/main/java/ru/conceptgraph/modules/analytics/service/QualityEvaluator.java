@@ -9,6 +9,17 @@ import java.util.Set;
 
 
 public class QualityEvaluator {
+    private record Pair(long low, long high) {}
+
+    private static Set<Pair> pairs(Collection<Edge> edges) {
+        Set<Pair> result = new HashSet<>();
+        for (Edge edge : edges) {
+            long a = edge.sourceConceptId(), b = edge.targetConceptId();
+            result.add(new Pair(Math.min(a, b), Math.max(a, b)));
+        }
+        return result;
+    }
+
 
     /**
      * Вычисляет Precision, Recall и F1-Score на основе сравнения
@@ -27,8 +38,8 @@ public class QualityEvaluator {
             return new QualityMetrics(0.0,0.0,0.0);
         }
 
-        Set<Edge> systemSet = new HashSet<>(systemEdges);
-        Set<Edge> goldSet = new HashSet<>(goldStandard);
+        Set<Pair> systemSet = pairs(systemEdges);
+        Set<Pair> goldSet = pairs(goldStandard);
 
         long truePositives = systemSet.stream().filter(goldSet::contains).count();
 

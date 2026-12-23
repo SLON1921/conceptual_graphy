@@ -11,12 +11,9 @@ import javafx.scene.control.ProgressBar;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
-import com.zaxxer.hikari.HikariConfig;
-import com.zaxxer.hikari.HikariDataSource;
-
-import java.io.InputStream;
-import java.sql.Connection;
-import java.util.Properties;
+import ru.conceptgraph.core.config.AppConfig;
+import ru.conceptgraph.modules.infrastructure.repository.ConnectionPool;
+import ru.conceptgraph.modules.aiandnlp.service.OpenNlpEngine;
 import java.util.concurrent.CountDownLatch;
 
 public class SystemPreloader extends Preloader {
@@ -55,6 +52,7 @@ public class SystemPreloader extends Preloader {
 
         Scene scene = new Scene(root, 400, 180);
         primaryStage.setScene(scene);
+        Platform.setImplicitExit(false);
         primaryStage.show();
 
         // Запуск сквозного тестирования окружения в фоновом потоке
@@ -71,26 +69,15 @@ public class SystemPreloader extends Preloader {
             // Шаг 1: Проверка версии Java Runtime Environment (JRE)
             updateProgress("Проверка версии JRE...", 0.2);
             validateJreVersion();
-            Thread.sleep(300); // Искусственная микро-пауза для плавности UI
-
-            // Шаг 2: Валидация файла конфигурации application.properties
-            updateProgress("Чтение конфигурации приложения...", 0.5);
-            Properties config = loadAndValidateProperties();
-            Thread.sleep(300);
-
-            // Шаг 3: Тестирование доступности пула соединений PostgreSQL
-            updateProgress("Проверка пула соединений PostgreSQL...", 0.8);
-            validateDatabaseConnection(config);
-
-            // Финализация
+            updateProgress("Проверка настроек и OpenNLP...", 0.5);
+            checkReadiness();
             updateProgress("Все системы готовы к работе", 1.0);
-            Thread.sleep(400);
 
-            // Закрытие прелоадера и переход к LoginFrame
+            // Закрытие прелоадера и переход к главному окну
             Platform.runLater(() -> preloaderStage.close());
             CHECKS_PASSED.countDown();
 
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             Platform.runLater(() -> {
                 showCriticalErrorAlert(e.getMessage());
                 System.exit(1); // Блокировка дальнейшего запуска
@@ -99,15 +86,15 @@ public class SystemPreloader extends Preloader {
     }
 
     /**
-     * Валидация версии JRE (Требование ТЗ: Версия 21+)
+     * Валидация версии JRE
      */
     private void validateJreVersion() {
         String version = System.getProperty("java.version");
         int majorVersion = Runtime.version().feature();
 
-        if (majorVersion < 21) {
+        if (majorVersion < 26) {
             throw new IllegalStateException(
-                    "Неподдерживаемая версия JRE: " + version + ". Требуется версия Java 21 или выше."
+                    "Неподдерживаемая версия JRE: " + version + ". Требуется версия Java 26 или выше."
             );
         }
     }
@@ -115,58 +102,15 @@ public class SystemPreloader extends Preloader {
     /**
      * Проверка структуры и наличия файла настроек application.properties
      */
-    private Properties loadAndValidateProperties() throws Exception {
-        Properties props = new Properties();
-        try (InputStream input = getClass().getClassLoader().getResourceAsStream("application.properties")) {
-            if (input == null) {
-                throw new IllegalStateException("Критическая ошибка: Файл application.properties не найден в resources.");
-            }
-            props.load(input);
+    public static void checkReadiness() {
+        AppConfig.loadProperties();
+        if (SystemPreloader.class.getResource("/ru/conceptgraph/modules/aiandnlp/view/window.css") == null) {
+            throw new IllegalStateException("Не найден window.css");
         }
-
-        // Проверка обязательных ключей
-        String[] requiredKeys = {"db.url", "db.user", "db.password"};
-        for (String key : requiredKeys) {
-            if (!props.containsKey(key) || props.getProperty(key).trim().isEmpty()) {
-                throw new IllegalArgumentException("Ошибка конфигурации: Ключ '" + key + "' отсутствует или пуст.");
-            }
-        }
-        return props;
+        new OpenNlpEngine();
+        ConnectionPool.initialize();
     }
 
-    /**
-     * Тестовое поднятие пула соединений HikariCP и пинг СУБД PostgreSQL
-     */
-    private void validateDatabaseConnection(Properties props) {
-        HikariConfig config = new HikariConfig();
-        config.setDriverClassName("org.postgresql.Driver");
-        config.setJdbcUrl(props.getProperty("db.url"));
-        config.setUsername(props.getProperty("db.user"));
-        config.setPassword(props.getProperty("db.password"));
-
-        // Жесткие лимиты тайм-аута, чтобы прелоадер не завис навечно при "лежащей" базе
-        config.setConnectionTimeout(15000); // 4 секунды на ожидание
-        config.setValidationTimeout(2000);
-        config.setMaximumPoolSize(2);      // Минимальный тестовый размер
-
-        try (HikariDataSource dataSource = new HikariDataSource(config);
-             Connection connection = dataSource.getConnection()) {
-
-            if (connection == null || connection.isClosed()) {
-                throw new IllegalStateException("Не удалось получить активное соединение из пула HikariCP.");
-            }
-            // Выполняем базовый пинг-запрос
-            try (var statement = connection.createStatement()) {
-                statement.executeQuery("SELECT 1");
-            }
-        } catch (Exception e) {
-            throw new RuntimeException("PostgreSQL недоступен: " + e.getMessage(), e);
-        }
-    }
-
-    /**
-     * Безопасное обновление состояния графических элементов из фонового потока
-     */
     private void updateProgress(String status, double progress) {
         Platform.runLater(() -> {
             statusLabel.setText(status);

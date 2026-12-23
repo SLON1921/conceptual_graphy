@@ -132,6 +132,7 @@ public final class OllamaModels {
                 .build();
         HttpResponse<InputStream> response = downloader.send(request, HttpResponse.BodyHandlers.ofInputStream());
         if (response.statusCode() != 200) {
+            response.body().close();
             throw new IOException("ollama.com ответил " + response.statusCode());
         }
         long total = response.headers().firstValueAsLong("Content-Length").orElse(-1);

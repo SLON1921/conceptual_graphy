@@ -12,7 +12,7 @@ import java.util.Set;
 
 /**
  * Выбор значения омонима по контексту: «Сходня» — река или город.
- * Сравнивает слова предложения с первыми абзацами статей-кандидатов и берёт статью с наибольшим score.
+ * Сравнивает контекст вхождения с заголовками и описаниями статей.
  */
 public class HomonymResolver {
 
@@ -20,12 +20,20 @@ public class HomonymResolver {
      * Один вариант значения.
      *
      * @param title   заголовок статьи («Сходня (река)»)
-     * @param snippet первые предложения статьи
-     * @param length  объём статьи в символах — мера популярности (0, если неизвестно)
+     * @param snippet первые два абзаца статьи
+     * @param length  объём статьи в символах (-1, если неизвестно)
      */
-    public record Meaning(String title, String snippet, int length) {
+    public record Meaning(String title, String snippet, int length, boolean disambiguation) {
+        public Meaning(String title, String snippet, int length) {
+            this(title, snippet, length, false);
+        }
+
         public Meaning(String title, String snippet) {
-            this(title, snippet, 0);
+            this(title, snippet, -1);
+        }
+
+        public boolean disambiguation() {
+            return disambiguation || normalize(title).endsWith(" (значения)");
         }
 
         public String url() {
@@ -40,52 +48,55 @@ public class HomonymResolver {
 
     private static final Set<String> STOP_WORDS = Set.of(
             "это", "этот", "который", "которая", "также", "после", "через", "между",
-            "более", "около", "было", "были", "будет", "году", "года", "своей", "своих"
+            "более", "около", "было", "были", "будет", "году", "года", "своей", "своих",
+            "без", "где", "для", "его", "или", "как", "она", "они", "под", "при", "что"
     );
 
     /**
-     * @param sentence   предложение, где стоит слово (OpenNlpEngine.sentenceAround)
-     * @param candidates варианты в порядке поиска Википедии
-     * @return лучший вариант; при равном score — более популярный (длиннее статья,
-     *         при равной длине — раньше в поиске); null, если вариантов нет
+     * @return единственная статья с лучшей положительной оценкой или null
      */
-    public Choice choose(String sentence, List<Meaning> candidates) {
-        if (candidates == null || candidates.isEmpty()) {
-            return null;
-        }
+    public Choice choose(String word, String sentence, List<Meaning> candidates) {
         Set<String> context = stems(sentence);
+        context.removeAll(stems(word));
 
         Choice best = null;
+        boolean tied = false;
         for (Meaning candidate : candidates) {
+            if (candidate.disambiguation()) continue;
             Set<String> words = stems(candidate.title() + " " + candidate.snippet());
-            words.retainAll(context); // остаются только общие с предложением слова
+            words.retainAll(context);
             int score = words.size();
-            boolean better = best == null
-                    || score > best.score()
-                    || (score == best.score() && candidate.length() > best.meaning().length());
-            if (better) {
+            if (score == 0) continue;
+            if (best == null || score > best.score()) {
                 best = new Choice(candidate, score);
+                tied = false;
+            } else if (score == best.score()) {
+                tied = true;
             }
         }
-        return best;
+        return tied ? null : best;
     }
 
     /**
-     * Оставляет только статьи вида «Слово (уточнение)» — так в Википедии называются разные значения
-     * одного слова. Если таких меньше двух, слово не омоним и выбирать нечего.
+     * Учитывает точный заголовок и заголовки того же понятия с уточнениями.
+     * Страницы значений указывают на неоднозначность и исключаются при выборе статьи.
      */
-    public static List<Meaning> homonymCandidates(String word, List<Meaning> meanings) {
+    public static List<Meaning> matchingCandidates(String word, List<Meaning> meanings) {
         List<Meaning> result = new ArrayList<>();
-        if (word == null || meanings == null) {
-            return result;
-        }
-        String prefix = normalize(word) + " (";
+        String key = RussianMorphology.stemKey(word);
         for (Meaning meaning : meanings) {
-            if (normalize(meaning.title()).startsWith(prefix)) {
+            String title = meaning.title();
+            int qualifier = title.lastIndexOf(" (");
+            String name = qualifier >= 0 && title.endsWith(")") ? title.substring(0, qualifier) : title;
+            if (RussianMorphology.stemKey(name).equals(key)) {
                 result.add(meaning);
             }
         }
-        return result.size() >= 2 ? result : List.of();
+        return result;
+    }
+
+    static boolean hasExactTitle(String word, Meaning meaning) {
+        return RussianMorphology.stemKey(meaning.title()).equals(RussianMorphology.stemKey(word));
     }
 
     /** Тип по уточнению в скобках: «Орёл (река)» -> GEOGRAPHY, «Орёл (город)» -> GEOGRAPHY */
@@ -109,8 +120,7 @@ public class HomonymResolver {
     }
 
     /**
-     * Разбивает текст на слова и обрезает их до 5 букв, чтобы разные падежи совпадали:
-     * «станции» и «станция» -> «станц». Короткие слова (меньше 4 букв) и служебные выбрасываем.
+     * Приводит слова к основе и сравнивает до пяти букв: «станции» и «станция» -> «станц».
      */
     private Set<String> stems(String text) {
         Set<String> result = new HashSet<>();
@@ -118,10 +128,11 @@ public class HomonymResolver {
             return result;
         }
         for (String word : normalize(text).split("[^\\p{L}]+")) {
-            if (word.length() < 4 || STOP_WORDS.contains(word)) {
+            if (word.length() < 3 || STOP_WORDS.contains(word)) {
                 continue;
             }
-            result.add(word.length() > 5 ? word.substring(0, 5) : word);
+            String stem = RussianMorphology.stemKey(word);
+            result.add(stem.length() > 5 ? stem.substring(0, 5) : stem);
         }
         return result;
     }

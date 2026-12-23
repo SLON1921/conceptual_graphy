@@ -42,12 +42,16 @@ public record HardwareInfo(int ramGb, String gpuName, int vramGb) {
                     "--query-gpu=name,memory.total", "--format=csv,noheader,nounits")
                     .redirectErrorStream(true)
                     .start();
+            if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                process.destroy();
+                return null;
+            }
             String line;
             try (BufferedReader reader = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 line = reader.readLine(); // «NVIDIA GeForce RTX 5070, 12227»
             }
-            if (!process.waitFor(3, TimeUnit.SECONDS) || process.exitValue() != 0 || line == null) {
+            if (process.exitValue() != 0 || line == null) {
                 process.destroy();
                 return null;
             }

@@ -13,7 +13,7 @@ import java.util.List;
 
 public class OpenNlpEngine {
 
-    private POSTaggerME posTagger;
+    private final POSTaggerME posTagger;
 
     public OpenNlpEngine() {
         // Загрузка модели через стандартный механизм ресурсов Maven
@@ -25,7 +25,7 @@ public class OpenNlpEngine {
             this.posTagger = new POSTaggerME(model);
             System.out.println("[Успех]: Лингвистическая модель ru-pos.bin успешно загружена из ресурсов");
         } catch (Exception e) {
-            System.err.println("[ ошибка NLP]: Не удалось инициализировать модель: " + e.getMessage());
+            throw new IllegalStateException("Не удалось загрузить модель OpenNLP ru-pos.bin", e);
         }
     }
 
@@ -39,9 +39,26 @@ public class OpenNlpEngine {
             return concepts;
         }
 
-        String cleanedText = rawText;
+        return extractNouns(rawText, () -> false);
+    }
 
-        // Используем встроенный токенизатор НЛП для разбиения текста на слова
+    List<ConceptEntity> extractNouns(String text, java.util.function.BooleanSupplier cancelled) {
+        List<ConceptEntity> concepts = new ArrayList<>();
+        for (int from = 0; from < text.length();) {
+            if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            int to = Math.min(from + 4096, text.length());
+            if (to < text.length()) {
+                int boundary = to;
+                while (boundary > from && !Character.isWhitespace(text.charAt(boundary - 1))) boundary--;
+                if (boundary > from) to = boundary;
+            }
+            extractBlock(text.substring(from, to), from, concepts);
+            from = to;
+        }
+        return concepts;
+    }
+
+    private void extractBlock(String cleanedText, int offset, List<ConceptEntity> concepts) {
         SimpleTokenizer tokenizer = SimpleTokenizer.INSTANCE;
 
         // Получаем спаны — они сразу содержат и само слово и его первый/последний символы в тексте
@@ -51,7 +68,7 @@ public class OpenNlpEngine {
         String[] tokens = Span.spansToStrings(tokenSpans, cleanedText);
 
         // Если модель загружена — определяем части речи
-        if (posTagger != null && tokens.length > 0) {
+        if (tokens.length > 0) {
             String[] tags = posTagger.tag(tokens);
 
             for (int i = 0; i < tokens.length; i++) {
@@ -59,7 +76,8 @@ public class OpenNlpEngine {
                 String tag = tags[i];
 
                 // В корпусах Universal Dependencies существительные обозначаются тегом "NOUN" или "PROPN"
-                if ("NOUN".equalsIgnoreCase(tag) || "PROPN".equalsIgnoreCase(tag)) {
+                if ("NOUN".equalsIgnoreCase(tag) || "PROPN".equalsIgnoreCase(tag)
+                        || (RussianMorphology.isLatin(word) && Character.isUpperCase(word.charAt(0)))) {
                     if (word.length() > 2) {
                         int startChar = tokenSpans[i].getStart();
                         int endChar = tokenSpans[i].getEnd();
@@ -79,7 +97,7 @@ public class OpenNlpEngine {
                         // Слово в начале предложения пишется с большой буквы по правилам,
                         // поэтому обычное существительное там приводим к нижнему регистру
                         String value = word;
-                        if (sentenceStart && "NOUN".equalsIgnoreCase(tag)
+                        if (sentenceStart && !RussianMorphology.isLatin(word) && "NOUN".equalsIgnoreCase(tag)
                                 && !RussianMorphology.isAbbreviation(word)) {
                             value = word.toLowerCase();
                         }
@@ -88,28 +106,16 @@ public class OpenNlpEngine {
                         // а группирует их по RussianMorphology.stemKey
                         EntityType type = determineEntityType(value, sentenceStart);
 
-                        ConceptEntity concept = new ConceptEntity(value, type, startChar, endChar);
+                        ConceptEntity concept = new ConceptEntity(value, type, offset + startChar, offset + endChar);
 
                         // Добавляем в список
                         concepts.add(concept);
                     }
                 }
             }
-        } else {
-            // Резервный вариант (если бинарник модели на ПК не инициализировался)
-            for (Span span : tokenSpans) {
-                String word = cleanedText.substring(span.getStart(), span.getEnd());
-                if (word.length() > 4 && Character.isLetter(word.charAt(0))) {
-                    EntityType type = determineEntityType(word, false);
-                    concepts.add(new ConceptEntity(word, type, span.getStart(), span.getEnd()));
-                }
-            }
         }
-
-        return concepts;
     }
 
-    /** Предел длины контекста для Ollama, чтобы не упираться в окно модели на длинных абзацах */
     private static final int MAX_SENTENCE_LENGTH = 400;
 
     /**

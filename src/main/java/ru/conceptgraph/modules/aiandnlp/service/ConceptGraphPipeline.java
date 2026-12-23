@@ -6,18 +6,23 @@ import ru.conceptgraph.modules.infrastructure.repository.ConceptRepository;
 import ru.conceptgraph.shared.ConceptEntity;
 import ru.conceptgraph.shared.Edge;
 import ru.conceptgraph.shared.EntityType;
+import ru.conceptgraph.shared.PageRange;
 
+import ru.conceptgraph.modules.infrastructure.service.WikipediaClient;
+import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 
 /**
  * Общий конвейер анализа документов для консольной версии и окна:
- * люди, даты и существительные -> омонимы (Википедия) -> тип (словари) -> БД -> рёбра графа.
+ * люди, даты и существительные -> омонимы (Википедия) -> тип (словари) -> рёбра графа -> БД.
  *
  * <p>Рёбра строит {@link GraphBuilder} Вани (модуль analytics) по расстоянию между словами в тексте.</p>
  *
@@ -27,7 +32,19 @@ import java.util.function.Consumer;
 public class ConceptGraphPipeline {
 
     /** Документ на вход: имя, путь, размер файла в байтах и извлечённый текст */
-    public record DocumentInput(String name, String path, long size, String text) {
+    public record DocumentInput(String name, String path, long size, String text, String index, String bibliography,
+                                List<PageRange> pages, boolean hasIndex) {
+        public DocumentInput {
+            pages = List.copyOf(pages);
+        }
+
+        public DocumentInput(String name, String path, long size, String text, String index, String bibliography) {
+            this(name, path, size, text, index, bibliography, List.of(), index != null && !index.isEmpty());
+        }
+
+        public DocumentInput(String name, String path, long size, String text) {
+            this(name, path, size, text, "", "");
+        }
     }
 
     /** Итог по одному документу для вкладки «Документы» */
@@ -62,7 +79,23 @@ public class ConceptGraphPipeline {
                          Map<String, Long> stageMillis,
                          boolean savedToDb,
                          List<DocumentInput> inputs,
-                         List<NodeMention> mentions) {
+                         List<NodeMention> mentions,
+                         Map<Long, WikipediaClient.WikiData> articles,
+                         WikipediaRecognition wikipedia) {
+        public Result(List<ConceptEntity> nodes, Map<Long, Integer> frequency, List<Edge> edges,
+                      List<DocumentReport> documents, List<DateFound> dates, List<String> errors,
+                      Map<String, Long> stageMillis, boolean savedToDb, List<DocumentInput> inputs,
+                      List<NodeMention> mentions, Map<Long, WikipediaClient.WikiData> articles) {
+            this(nodes, frequency, edges, documents, dates, errors, stageMillis, savedToDb, inputs, mentions,
+                    articles, WikipediaRecognition.DISABLED);
+        }
+
+        public Result(List<ConceptEntity> nodes, Map<Long, Integer> frequency, List<Edge> edges,
+                      List<DocumentReport> documents, List<DateFound> dates, List<String> errors,
+                      Map<String, Long> stageMillis, boolean savedToDb, List<DocumentInput> inputs,
+                      List<NodeMention> mentions) {
+            this(nodes, frequency, edges, documents, dates, errors, stageMillis, savedToDb, inputs, mentions, Map.of());
+        }
     }
 
     /** Вхождение узла в документ: номер документа в inputs и позиция первого символа */
@@ -79,11 +112,13 @@ public class ConceptGraphPipeline {
         String fixedValue;       // для людей и омонимов значение задано заранее
         EntityType fixedType;
         HomonymResolver.Meaning meaning; // статья Википедии для wiki_cache (если нашлась)
+        boolean meaningFromSearchOnly; // библиография использует уже загруженный фрагмент статьи
         ConceptEntity node;      // итоговый узел
     }
 
     /** Связь создаётся, если понятия стоят не дальше этого числа слов друг от друга */
     private static final int EDGE_WORD_THRESHOLD = 10;
+    private static final double INDEX_BOOST_FACTOR = 1.5;
 
     private final OpenNlpEngine nlpEngine;
     private final GraphBuilder graphBuilder = new GraphBuilder();
@@ -95,6 +130,16 @@ public class ConceptGraphPipeline {
     private MeaningSource meaningSource;
 
     private List<String> errors;
+    private java.util.function.BooleanSupplier cancelled = () -> false;
+
+    ConceptGraphPipeline withCancellation(java.util.function.BooleanSupplier cancelled) {
+        this.cancelled = cancelled;
+        return this;
+    }
+
+    private void checkCancelled() {
+        if (cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+    }
 
     public ConceptGraphPipeline(OpenNlpEngine nlpEngine,
                                 AppExceptionHandler exceptionHandler,
@@ -114,7 +159,11 @@ public class ConceptGraphPipeline {
         return processAll(List.of(new DocumentInput(name, path, size, text)));
     }
 
-    public Result processAll(List<DocumentInput> documents) {
+    public synchronized Result processAll(List<DocumentInput> documents) {
+        Instant selectedAt = Instant.now();
+        var counts = new WikipediaRecognition.Counts();
+        var wikiSource = meaningSource instanceof WikipediaMeaningSource wiki ? wiki : null;
+        var initialTraffic = wikiSource == null ? WikipediaRecognition.Traffic.EMPTY : wikiSource.traffic();
         errors = new ArrayList<>();
         Map<String, Long> stageMillis = new LinkedHashMap<>();
         List<DocumentReport> reports = new ArrayList<>();
@@ -122,15 +171,26 @@ public class ConceptGraphPipeline {
 
         // 1. Люди, даты и существительные по каждому документу
         long t = System.currentTimeMillis();
+        List<List<PersonExtractor.Raw>> detectedPersons = new ArrayList<>();
+        for (DocumentInput doc : documents) {
+            checkCancelled();
+            detectedPersons.add(personExtractor.detect(doc.text()));
+        }
+        var personsByDocument = personExtractor.resolve(detectedPersons);
+
         Map<String, Group> groups = new LinkedHashMap<>();
         for (int d = 0; d < documents.size(); d++) {
+            checkCancelled();
             long docStart = System.currentTimeMillis();
             DocumentInput doc = documents.get(d);
             String text = doc.text() == null ? "" : doc.text();
 
-            List<PersonExtractor.PersonMention> persons = personExtractor.extractPersons(text);
+            List<PersonExtractor.PersonMention> persons = personsByDocument.get(d);
             List<DateExtractor.DateMention> docDates = dateExtractor.extractDates(text);
-            List<ConceptEntity> nouns = nlpEngine.extractNouns(text);
+            List<ConceptEntity> nouns = nlpEngine.extractNouns(text, cancelled);
+            var reserved = new java.util.BitSet();
+            persons.forEach(p -> reserved.set(p.startChar(), p.endChar()));
+            docDates.forEach(date -> reserved.set(date.startChar(), date.endChar()));
 
             for (PersonExtractor.PersonMention person : persons) {
                 Group group = groups.computeIfAbsent("person:" + person.key(), k -> new Group());
@@ -142,7 +202,7 @@ public class ConceptGraphPipeline {
             int nounCount = 0;
             for (ConceptEntity noun : nouns) {
                 // Части имён («Михаил», «Ломоносов») и дат («октября», «году») уже учтены целиком
-                if (overlapsPerson(noun, persons) || overlapsDate(noun, docDates)) {
+                if (reserved.get(noun.startChar())) {
                     continue;
                 }
                 groups.computeIfAbsent("word:" + RussianMorphology.stemKey(noun.value()), k -> new Group())
@@ -162,7 +222,7 @@ public class ConceptGraphPipeline {
         // 2. Омонимы: разные значения одного слова становятся разными узлами
         if (meaningSource != null) {
             t = System.currentTimeMillis();
-            groups = splitHomonyms(groups, documents);
+            groups = splitHomonyms(groups, documents, counts);
             stageMillis.put("Омонимы (Википедия)", System.currentTimeMillis() - t);
         }
         log.accept("Уникальных понятий: " + groups.size());
@@ -174,23 +234,47 @@ public class ConceptGraphPipeline {
         }
         stageMillis.put("Тип понятий (словари)", System.currentTimeMillis() - t);
 
-        // 4. Сохранение в БД; без базы — локальные ID
+        // Сначала полный граф на локальных ID. После commit заменяем все ID одновременно.
+        Map<String, Long> localIds = new LinkedHashMap<>();
+        for (Group group : groups.values()) {
+            long id = localIds.computeIfAbsent(group.node.value(), key -> localIds.size() + 1L);
+            group.node = withId(group.node, id);
+        }
         t = System.currentTimeMillis();
-        boolean savedToDb = saveToDatabase(groups, documents);
-        if (!savedToDb) {
-            log.accept("[БД]: база недоступна, граф строится без сохранения (локальные ID).");
-            long localId = 1;
+        var wikiEvidence = meaningSource == null ? null : new WikiEdgeEvidence(nlpEngine, cancelled, this::checkCancelled);
+        List<Edge> edges = buildEdges(groups, documents, wikiEvidence);
+        stageMillis.put("Рёбра графа", System.currentTimeMillis() - t);
+
+        t = System.currentTimeMillis();
+        checkCancelled();
+        var persisted = saveToDatabase(groups, documents, edges);
+        boolean savedToDb = persisted != null;
+        if (savedToDb) {
             for (Group group : groups.values()) {
-                group.node = withId(group.node, localId++);
+                group.node = withId(group.node, persisted.ids().get(group.node.id()));
             }
+            edges = persisted.edges();
         }
         stageMillis.put("База данных", System.currentTimeMillis() - t);
 
-        if (savedToDb && meaningSource != null) {
+        Map<Long, WikipediaClient.WikiData> articles = new HashMap<>();
+        var recognition = WikipediaRecognition.DISABLED;
+        if (meaningSource != null) {
             t = System.currentTimeMillis();
-            saveWikiCache(groups);
+            saveWikiCache(groups, articles, savedToDb, wikiEvidence, counts, selectedAt);
+            var traffic = wikiSource == null ? WikipediaRecognition.Traffic.EMPTY : wikiSource.traffic();
+            recognition = counts.result(traffic.since(initialTraffic, counts.articleWriteErrors));
+            log.accept(recognition.cacheSummary());
+            log.accept(wikiEvidence.summary());
+            if (wikiEvidence.failed() > 0) {
+                logError("[Подтверждение Wikipedia] Не удалось проверить фрагменты: " + wikiEvidence.failed());
+            }
+            wikiEvidence.example().ifPresent(e -> log.accept("[Подтверждение Wikipedia] Пример (локальные ID "
+                    + e.pair().first() + "–" + e.pair().second() + ", документ №" + (e.document() + 1)
+                    + ", источник ID " + e.sourceId() + "): " + e.url() + ", существительное «" + e.noun() + "»"));
             stageMillis.put("Кэш Википедии", System.currentTimeMillis() - t);
         }
+        log.accept(recognition.summary());
 
         // Два разных ключа могут дать одно значение в БД (value UNIQUE) — тогда это один узел
         Map<Long, ConceptEntity> nodesById = new LinkedHashMap<>();
@@ -201,18 +285,6 @@ public class ConceptGraphPipeline {
         }
         List<ConceptEntity> nodes = new ArrayList<>(nodesById.values());
 
-        // 5. Рёбра: GraphBuilder Вани по расстоянию между словами
-        t = System.currentTimeMillis();
-        List<Edge> edges = buildEdges(groups, documents);
-        if (savedToDb && !edges.isEmpty()) {
-            try {
-                ConceptRepository.saveGraphEdges(edges);
-            } catch (Exception | LinkageError e) {
-                logError("[БД]: не удалось сохранить рёбра графа: " + e.getMessage());
-            }
-        }
-        stageMillis.put("Рёбра графа", System.currentTimeMillis() - t);
-
         List<NodeMention> mentions = new ArrayList<>();
         for (Group group : groups.values()) {
             for (Mention mention : group.mentions) {
@@ -221,82 +293,159 @@ public class ConceptGraphPipeline {
         }
 
         return new Result(nodes, frequency, edges, reports, dates, errors, stageMillis, savedToDb,
-                List.copyOf(documents), mentions);
+                List.copyOf(documents), mentions, Map.copyOf(articles), recognition);
     }
 
     // ---------------------------------------------------------------- омонимы
 
-    private Map<String, Group> splitHomonyms(Map<String, Group> groups, List<DocumentInput> documents) {
+    private Map<String, Group> splitHomonyms(Map<String, Group> groups, List<DocumentInput> documents,
+                                             WikipediaRecognition.Counts counts) {
         Map<String, Group> result = new LinkedHashMap<>();
+        Map<Integer, Bibliography> bibliographies = new HashMap<>();
         for (Map.Entry<String, Group> entry : groups.entrySet()) {
+            checkCancelled();
             Group group = entry.getValue();
             if (group.fixedType == EntityType.PERSON) {
                 result.put(entry.getKey(), group);
                 continue;
             }
             String word = mostFrequentSurface(group);
-            List<HomonymResolver.Meaning> candidates;
+            List<HomonymResolver.Meaning> meanings;
             try {
-                candidates = HomonymResolver.homonymCandidates(word, meaningSource.findMeanings(word));
-            } catch (Exception e) {
-                logError("[Википедия] " + word + ": " + e.getMessage());
-                candidates = List.of();
+                meanings = meaningSource.findMeanings(word);
+            } catch (CancellationException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                if (e instanceof WikipediaClient.BudgetExceededException) counts.budgetSkipped += group.mentions.size();
+                else if (e instanceof WikipediaClient.ArticleNotFoundException) counts.noCandidates += group.mentions.size();
+                else counts.sourceFailed += group.mentions.size();
+                logWikipediaProblem(e);
+                result.put(entry.getKey(), group);
+                continue;
             }
+            var candidates = HomonymResolver.matchingCandidates(word, meanings);
             if (candidates.isEmpty()) {
-                group.meaning = exactArticle(word, meaningSource.findMeanings(word));
+                counts.noCandidates += group.mentions.size();
+                errors.add("[Нет статьи] " + word);
+                result.put(entry.getKey(), group);
+                continue;
+            }
+            if (candidates.size() == 1 && !candidates.getFirst().disambiguation()
+                    && HomonymResolver.hasExactTitle(word, candidates.getFirst())) {
+                group.meaning = candidates.getFirst();
+                counts.selected += group.mentions.size();
                 result.put(entry.getKey(), group);
                 continue;
             }
             // Значение выбираем для каждого вхождения по его предложению
+            Group unresolved = new Group();
+            Map<Integer, Map<String, String>> relatedByDocument = new HashMap<>();
             for (Mention mention : group.mentions) {
-                String sentence = OpenNlpEngine.sentenceAround(
-                        documents.get(mention.doc()).text(), mention.start(), mention.end());
-                HomonymResolver.Choice choice = homonymResolver.choose(sentence, candidates);
+                checkCancelled();
+                var document = documents.get(mention.doc());
+                String sentence = OpenNlpEngine.sentenceAround(document.text(), mention.start(), mention.end());
+                HomonymResolver.Choice choice = homonymResolver.choose(word, sentence, candidates);
+                boolean fromBibliography = false;
+                String bibliographyText = document.bibliography();
+                if (choice == null && bibliographyText != null && !bibliographyText.isEmpty()) {
+                    var bibliography = bibliographies.computeIfAbsent(mention.doc(), d ->
+                            Bibliography.parse(bibliographyText, this::checkCancelled));
+                    var related = relatedByDocument.computeIfAbsent(mention.doc(), d -> new HashMap<>());
+                    String context = related.computeIfAbsent(SectionTerms.normalize(mention.surface()),
+                            term -> bibliography.relatedContext(term, this::checkCancelled));
+                    if (!context.isEmpty()) {
+                        var fallback = homonymResolver.choose(word, sentence + context, candidates);
+                        if (fallback != null && exactArticleTerm(word, fallback.meaning().title())) {
+                            choice = fallback;
+                            fromBibliography = true;
+                            counts.bibliographySelected++;
+                        }
+                    }
+                }
+                if (choice == null) {
+                    counts.ambiguous++;
+                    unresolved.mentions.add(mention);
+                    result.putIfAbsent(entry.getKey(), unresolved);
+                    continue;
+                }
                 String title = choice.meaning().title();
+                counts.selected++;
                 Group meaningGroup = result.computeIfAbsent(entry.getKey() + "#" + title, k -> new Group());
                 meaningGroup.fixedValue = title;
                 meaningGroup.fixedType = HomonymResolver.typeHint(title);
+                meaningGroup.meaningFromSearchOnly = fromBibliography
+                        && (meaningGroup.meaning == null || meaningGroup.meaningFromSearchOnly);
                 meaningGroup.meaning = choice.meaning();
                 meaningGroup.mentions.add(mention);
             }
-            log.accept("[Омоним] " + word + ": варианты " + candidates.stream()
-                    .map(HomonymResolver.Meaning::title).toList());
+            if (!unresolved.mentions.isEmpty()) {
+                errors.add("[Неопределённое значение] " + word);
+                String unresolvedValue = mostFrequentSurface(unresolved);
+                Group resolved = result.get(entry.getKey() + "#" + unresolvedValue);
+                if (resolved != null) {
+                    // Значение узла уникально и в локальном графе, и в БД.
+                    resolved.fixedValue = unresolvedValue + " (статья Википедии)";
+                }
+            }
         }
         return result;
     }
 
-    /** Статья, заголовок которой совпадает со словом (с точностью до падежа и ё) */
-    private static HomonymResolver.Meaning exactArticle(String word, List<HomonymResolver.Meaning> meanings) {
-        String key = RussianMorphology.stemKey(word);
-        for (HomonymResolver.Meaning meaning : meanings) {
-            if (RussianMorphology.stemKey(meaning.title()).equals(key)) {
-                return meaning;
-            }
-        }
-        return null;
+    private static boolean exactArticleTerm(String word, String title) {
+        int qualifier = title.lastIndexOf(" (");
+        String base = qualifier >= 0 && title.endsWith(")") ? title.substring(0, qualifier) : title;
+        return SectionTerms.normalize(word).equals(SectionTerms.normalize(base));
     }
 
     /** Кэш Википедии: выбранная статья для каждого понятия, у которого она нашлась */
-    private void saveWikiCache(Map<String, Group> groups) {
-        int saved = 0;
+    private void saveWikiCache(Map<String, Group> groups, Map<Long, WikipediaClient.WikiData> articles,
+                               boolean savedToDb, WikiEdgeEvidence evidence, WikipediaRecognition.Counts counts,
+                               Instant selectedAt) {
         for (Group group : groups.values()) {
-            HomonymResolver.Meaning meaning = group.meaning;
-            if (meaning == null) {
-                continue;
-            }
-            try {
-                int links = meaningSource.countLinks(meaning.title());
-                WikiCacheRepository.save(group.node.id(), meaning.url(), meaning.snippet(), links, meaning.length());
-                saved++;
-            } catch (Exception e) {
-                logError("[БД]: не удалось записать wiki_cache для " + group.node.value() + ": " + e.getMessage());
-                return;
+            checkCancelled();
+            var meaning = group.meaning;
+            if (meaning == null) continue;
+            var details = group.meaningFromSearchOnly ? null : selectedDetails(meaning, counts);
+            List<String> nouns = evidence.selectedNouns(meaning);
+            var data = details == null
+                    ? new WikipediaClient.WikiData(meaning.url(), meaning.snippet(), -1, -1, List.of(), null, nouns, null)
+                    : new WikipediaClient.WikiData(meaning.url(), meaning.snippet(), details.linksCount(),
+                        details.wordsCount(), details.sources(), details.externalUrlsCount(), nouns, details.detailsFetchedAt());
+            if (group.meaningFromSearchOnly && articles.containsKey(group.node.id())) continue;
+            articles.put(group.node.id(), data);
+            if (savedToDb) {
+                try {
+                    WikiCacheRepository.save(group.node.id(), data, selectedAt);
+                } catch (SQLException e) {
+                    counts.articleWriteErrors++;
+                }
             }
         }
-        log.accept("[Википедия]: в wiki_cache записано статей: " + saved);
     }
 
-    // ---------------------------------------------------------------- узлы
+    private WikipediaClient.WikiData selectedDetails(HomonymResolver.Meaning meaning, WikipediaRecognition.Counts counts) {
+        try {
+            var data = meaningSource.details(meaning);
+            checkCancelled();
+            if (data != null && meaning.url().equals(data.url())) return data;
+            if (!errors.contains("[Википедия] WIKI_ARTICLE_MISMATCH")) logError("[Википедия] WIKI_ARTICLE_MISMATCH");
+        } catch (CancellationException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            logWikipediaProblem(e);
+        }
+        counts.detailErrors++;
+        return null;
+    }
+
+    private void logWikipediaProblem(Exception e) {
+        String warning = switch (e) {
+            case WikipediaClient.BudgetExceededException ignored -> "[Лимит Wikipedia] WIKI_BUDGET";
+            case WikipediaClient.ArticleNotFoundException ignored -> "[Нет статьи] WIKI_ARTICLE_MISSING";
+            default -> "[Википедия] WIKI_SOURCE_FAILURE";
+        };
+        if (!errors.contains(warning)) logError(warning);
+    }
 
     private ConceptEntity buildNode(Group group) {
         Mention first = group.mentions.get(0);
@@ -334,115 +483,159 @@ public class ConceptGraphPipeline {
 
     // ---------------------------------------------------------------- рёбра
 
+    private record EdgeMention(long nodeId, int start, int end, WikiEdgeEvidence.Article article) {}
+
     /**
      * Рёбра по каждому документу считает GraphBuilder (вес тем больше, чем ближе слова),
      * веса из разных документов складываются, потом делятся на максимум,
      * чтобы попасть в 0..1, как ждёт ползунок «Вес связи от» в окне.
      */
-    private List<Edge> buildEdges(Map<String, Group> groups, List<DocumentInput> documents) {
-        Map<String, double[]> weights = new LinkedHashMap<>();
-        for (int d = 0; d < documents.size(); d++) {
-            List<GraphBuilder.OccurrenceInfo> occurrences = new ArrayList<>();
-            for (Group group : groups.values()) {
-                for (Mention mention : group.mentions) {
-                    if (mention.doc() == d) {
-                        occurrences.add(new GraphBuilder.OccurrenceInfo(group.node.id(), mention.start()));
-                    }
-                }
+    private List<Edge> buildEdges(Map<String, Group> groups, List<DocumentInput> documents, WikiEdgeEvidence wiki) {
+        Map<WikiEdgeEvidence.Pair, Double> weights = new LinkedHashMap<>();
+        List<List<EdgeMention>> byDocument = new ArrayList<>();
+        for (int d = 0; d < documents.size(); d++) byDocument.add(new ArrayList<>());
+        for (Group group : groups.values()) {
+            var article = wiki == null ? null : WikiEdgeEvidence.Article.selected(group.meaning);
+            for (Mention mention : group.mentions) {
+                if (wiki != null) checkCancelled();
+                byDocument.get(mention.doc()).add(new EdgeMention(
+                        group.node.id(), mention.start(), mention.end(), article));
             }
-            try {
-                // Предметный указатель пока не выделяется, поэтому без усиления (пустой набор, коэффициент 1)
-                for (Edge edge : graphBuilder.buildGraph((long) d, occurrences, EDGE_WORD_THRESHOLD, Set.of(), 1.0)) {
-                    long a = Math.min(edge.sourceConceptId(), edge.targetConceptId());
-                    long b = Math.max(edge.sourceConceptId(), edge.targetConceptId());
-                    weights.computeIfAbsent(a + "-" + b, k -> new double[1])[0] += edge.weight();
-                }
-            } catch (Exception e) {
-                reportFailure("EDGES_" + documents.get(d).name(), e);
+        }
+        for (int d = 0; d < documents.size(); d++) {
+            checkCancelled();
+            var document = documents.get(d);
+            var rawMentions = byDocument.get(d);
+            var confirmed = confirmedIndexIds(document, rawMentions);
+            var wikiDocument = wiki == null ? null : wiki.new Document(d);
+            var occurrences = wordOccurrences(document, rawMentions, wikiDocument);
+            if (wikiDocument != null) wikiDocument.collectUniqueForms();
+            for (Edge edge : graphBuilder.buildGraph((long) d, occurrences, EDGE_WORD_THRESHOLD,
+                    confirmed, INDEX_BOOST_FACTOR)) {
+                var pair = WikiEdgeEvidence.Pair.of(edge);
+                weights.merge(pair, edge.weight(), Double::sum);
+                if (wikiDocument != null) wikiDocument.inspect(pair);
             }
         }
 
         double max = 0;
-        for (double[] w : weights.values()) {
-            max = Math.max(max, w[0]);
+        for (double weight : weights.values()) {
+            max = Math.max(max, weight);
         }
         List<Edge> edges = new ArrayList<>();
-        for (Map.Entry<String, double[]> entry : weights.entrySet()) {
-            String[] ids = entry.getKey().split("-");
-            edges.add(new Edge(Long.parseLong(ids[0]), Long.parseLong(ids[1]), entry.getValue()[0] / max, "связан"));
+        for (var entry : weights.entrySet()) {
+            if (wiki != null) checkCancelled();
+            var pair = entry.getKey();
+            double normalized = entry.getValue() / max;
+            if (wiki != null && wiki.confirms(pair)) {
+                edges.add(new Edge(pair.first(), pair.second(), 1.0, WikiEdgeEvidence.LABEL));
+            } else {
+                edges.add(new Edge(pair.first(), pair.second(), normalized));
+            }
         }
         return edges;
     }
 
+    private Set<Long> confirmedIndexIds(DocumentInput document, List<EdgeMention> mentions) {
+        String prefix = "[Указатель] " + document.name() + " (" + document.path() + "): ";
+        if (!document.hasIndex()) {
+            log.accept(prefix + "отсутствует");
+            return Set.of();
+        }
+        String text = document.text() == null ? "" : document.text();
+        String index = document.index() == null ? "" : document.index();
+        var result = SubjectIndex.verify(index, text, document.pages(),
+                mentions.stream().map(mention -> new SubjectIndex.Occurrence(
+                        mention.nodeId(), mention.start(), mention.end())).toList(), this::checkCancelled);
+        log.accept(prefix + (result.paginationAvailable() ? "" : "пагинация недоступна, ")
+                + (result.recognized() + result.unchecked() == 0 ? "пуст, " : "")
+                + "распознано " + result.recognized() + ", подтверждено записей " + result.confirmed()
+                + ", терминов " + result.terms() + ", непроверяемых " + result.unchecked()
+                + ", не найдено " + result.notFound() + ", ID для усиления " + result.conceptIds().size());
+        return result.conceptIds();
+    }
+
+    private List<GraphBuilder.OccurrenceInfo> wordOccurrences(DocumentInput document,
+                                                               List<EdgeMention> mentions,
+                                                               WikiEdgeEvidence.Document wiki) {
+        mentions.sort(java.util.Comparator.comparingInt(EdgeMention::start));
+        String text = document.text() == null ? "" : document.text();
+        int[] offsets = mentions.stream().mapToInt(EdgeMention::start).toArray();
+        int[] indices = WordPositions.indicesAt(text, offsets, this::checkCancelled);
+        List<GraphBuilder.OccurrenceInfo> occurrences = new ArrayList<>(indices.length);
+        int skipped = 0;
+        int firstInvalidOffset = 0;
+        for (int i = 0; i < indices.length; i++) {
+            if (indices[i] == WordPositions.NO_WORD) {
+                if (skipped++ == 0) firstInvalidOffset = offsets[i];
+            } else {
+                var mention = mentions.get(i);
+                occurrences.add(new GraphBuilder.OccurrenceInfo(mention.nodeId(), indices[i]));
+                if (wiki != null) wiki.addOccurrence(mention.nodeId(), mention.article(),
+                        text, mention.start(), mention.end());
+            }
+        }
+        if (skipped > 0) {
+            logError("[Рёбра] " + document.name() + ": пропущено вхождений без индекса слова: " + skipped
+                    + ", первое смещение " + firstInvalidOffset);
+        }
+        return occurrences;
+    }
+
     // ---------------------------------------------------------------- БД
 
-    /*
-     * Пул соединений инициализируется в статическом блоке и при недоступной базе
-     * бросает ExceptionInInitializerError / NoClassDefFoundError (это Error, а не Exception),
-     * поэтому ловим ещё и LinkageError.
-     */
-    private boolean saveToDatabase(Map<String, Group> groups, List<DocumentInput> documents) {
-        Long[] documentIds = new Long[documents.size()];
-        for (int d = 0; d < documents.size(); d++) {
-            DocumentInput doc = documents.get(d);
-            try {
-                documentIds[d] = ConceptRepository.saveDocument(doc.name(), doc.path(), doc.size());
-            } catch (Exception | LinkageError e) {
-                logError("[БД]: не удалось сохранить документ " + doc.name() + ": " + e.getMessage());
-                return false;
-            }
-        }
+    private record Persisted(Map<Long, Long> ids, List<Edge> edges) {}
 
-        for (Group group : groups.values()) {
-            Long conceptId;
-            try {
-                conceptId = ConceptRepository.saveConcept(group.node.value(), group.node.type());
-            } catch (Exception | LinkageError e) {
-                logError("[БД]: не удалось сохранить понятие " + group.node.value() + ": " + e.getMessage());
-                return false;
-            }
-            group.node = withId(group.node, conceptId);
-
-            for (Mention mention : group.mentions) {
-                try {
-                    ConceptRepository.saveOccurrences(documentIds[mention.doc()], conceptId, mention.start());
-                } catch (Exception | LinkageError e) {
-                    logError("[БД]: не удалось сохранить позицию " + mention.start()
-                            + " слова " + group.node.value() + ": " + e.getMessage());
-                    break;
-                }
-            }
-        }
-        return true;
-    }
-
-    // ---------------------------------------------------------------- служебное
-
-    private static boolean overlapsPerson(ConceptEntity noun, List<PersonExtractor.PersonMention> persons) {
-        for (PersonExtractor.PersonMention p : persons) {
-            if (noun.startChar() < p.endChar() && p.startChar() < noun.endChar()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean overlapsDate(ConceptEntity noun, List<DateExtractor.DateMention> dates) {
-        for (DateExtractor.DateMention d : dates) {
-            if (noun.startChar() < d.endChar() && d.startChar() < noun.endChar()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** Журнал ошибок пишет в БД; если база лежит, это не должно ронять анализ */
-    private void reportFailure(String word, Exception error) {
-        logError("[Ошибка] " + word + ": " + error.getMessage());
+    private Persisted saveToDatabase(Map<String, Group> groups, List<DocumentInput> documents, List<Edge> edges) {
+        if (documents.isEmpty()) return null;
         try {
-            exceptionHandler.CatchTheFailure(word, error);
-        } catch (Exception | LinkageError ignored) {
-            // уже записано в errors и в лог
+            return ConceptRepository.inTransaction(conn -> {
+                // Stable lock order for overlapping collections.
+                Map<String, Long> documentIds = new HashMap<>();
+                for (var doc : documents.stream().sorted(java.util.Comparator.comparing(DocumentInput::path)).toList()) {
+                    checkCancelled();
+                    long id = ConceptRepository.saveDocument(conn, doc.name(), doc.path(), doc.size());
+                    ConceptRepository.clearPositions(conn, id);
+                    documentIds.put(doc.path(), id);
+                }
+                Map<Long, Long> ids = new HashMap<>();
+                try (var batch = ConceptRepository.occurrences(conn)) {
+                    int pending = 0;
+                    for (Group group : groups.values().stream()
+                            .sorted(java.util.Comparator.comparing(g -> g.node.value())).toList()) {
+                        checkCancelled();
+                        var node = group.node;
+                        long id = ConceptRepository.saveConcept(conn, node.value(), node.type());
+                        ids.put(node.id(), id);
+                        for (var mention : group.mentions) {
+                            long doc = documentIds.get(documents.get(mention.doc()).path());
+                            ConceptRepository.addOccurrence(batch, doc, id, mention.start());
+                            if (++pending == 1000) {
+                                checkCancelled();
+                                batch.executeBatch();
+                                pending = 0;
+                            }
+                        }
+                    }
+                    if (pending > 0) batch.executeBatch();
+                }
+                List<Edge> mapped = new ArrayList<>();
+                for (var edge : edges) {
+                    long a = ids.get(edge.sourceConceptId()), b = ids.get(edge.targetConceptId());
+                    mapped.add(new Edge(Math.min(a, b), Math.max(a, b), edge.weight(), edge.label()));
+                }
+                ConceptRepository.saveGraphEdges(conn, mapped);
+                checkCancelled();
+                return new Persisted(ids, mapped);
+            });
+        } catch (java.sql.SQLException e) {
+            String state = e.getSQLState();
+            logError("[БД] Сохранение не подтверждено, ID локальные. "
+                    + (state == null ? "Соединение недоступно" : "SQLState " + state));
+            if (state != null && !state.startsWith("08") && exceptionHandler != null) {
+                exceptionHandler.CatchTheFailure("SAVE_GRAPH", new java.sql.SQLException("SQLState " + state));
+            }
+            return null;
         }
     }
 

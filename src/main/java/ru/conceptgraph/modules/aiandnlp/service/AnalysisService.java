@@ -26,6 +26,14 @@ public class AnalysisService {
         void log(String line);
     }
 
+    private final java.util.function.Supplier<MeaningSource> sources;
+
+    public AnalysisService() { this(WikipediaMeaningSource::new); }
+
+    AnalysisService(java.util.function.Supplier<MeaningSource> sources) {
+        this.sources = sources;
+    }
+
     private final AtomicBoolean cancelled = new AtomicBoolean();
 
     /** Попросить остановиться: анализ прервётся между файлами или после поиска понятий */
@@ -43,7 +51,9 @@ public class AnalysisService {
      * @return результат или null, если анализ отменили
      */
     public ConceptGraphPipeline.Result analyze(List<File> files, boolean useWikipedia, Progress progress) {
-        cancelled.set(false);
+        if (isCancelled()) return null;
+        files = files.stream().map(f -> f.toPath().toAbsolutePath().normalize().toFile()).distinct().toList();
+        List<String> skipped = new ArrayList<>();
 
         // 1. Текст из файлов; между файлами можно отменить
         List<ConceptGraphPipeline.DocumentInput> documents = new ArrayList<>();
@@ -53,11 +63,23 @@ public class AnalysisService {
                 return null;
             }
             File file = files.get(i);
-            String text = parser.extractText(file);
-            documents.add(new ConceptGraphPipeline.DocumentInput(
-                    file.getName(), file.getAbsolutePath(), file.length(), text));
+            try {
+                var parts = parser.parseSections(file.toPath());
+                if (parts.main().isBlank()) {
+                    skipped.add(file.getName() + ": нет основного текста");
+                } else {
+                    documents.add(new ConceptGraphPipeline.DocumentInput(file.getName(), file.getAbsolutePath(),
+                            file.length(), parts.main(), parts.index(), parts.bibliography(), parts.pages(),
+                            parts.hasIndex()));
+                }
+            } catch (Exception e) {
+                skipped.add(file.getName() + ": ошибка чтения (" + e.getClass().getSimpleName() + ")");
+            }
             progress.textExtracted(i + 1, files.size());
         }
+        if (isCancelled()) return null;
+        skipped.forEach(progress::log);
+        if (documents.isEmpty()) throw new IllegalArgumentException("Нет документов с доступным текстом");
         progress.log("Текст извлечён: " + documents.size() + " док.");
 
         // 2. Понятия, типы, БД и связи
@@ -66,9 +88,14 @@ public class AnalysisService {
                 new OpenNlpEngine(),
                 new AppExceptionHandler(),
                 progress::log
-        ).withMeaningSource(useWikipedia ? new WikipediaMeaningSource() : null);
-        ConceptGraphPipeline.Result result = pipeline.processAll(documents);
-        return cancelled.get() ? null : result;
+        ).withCancellation(this::isCancelled).withMeaningSource(useWikipedia ? sources.get() : null);
+        try {
+            var result = pipeline.processAll(documents);
+            result.errors().addAll(skipped);
+            return isCancelled() ? null : result;
+        } catch (java.util.concurrent.CancellationException e) {
+            return null;
+        }
     }
 
     /** Те же файлы, что берёт FolderScanner: все поддерживаемые, включая вложенные папки */
@@ -78,12 +105,18 @@ public class AnalysisService {
         return out;
     }
 
+    public static boolean skipEntry(File child) {
+        return child.isHidden() || child.getName().startsWith(".") || child.getName().startsWith("~$")
+                || java.nio.file.Files.isSymbolicLink(child.toPath());
+    }
+
     private static void collectSupported(File folder, List<File> out) {
         File[] children = folder.listFiles();
         if (children == null) {
             return;
         }
         for (File child : children) {
+            if (skipEntry(child)) continue;
             if (child.isDirectory()) {
                 collectSupported(child, out);
             } else if (SupportedFormats.isSupported(child)) {
