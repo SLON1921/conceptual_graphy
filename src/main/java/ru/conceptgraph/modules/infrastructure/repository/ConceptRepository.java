@@ -27,11 +27,16 @@ public class ConceptRepository {
      * @throws SQLException Если произошло критическое падение сессии или структуры БД.
      */
     public static Long saveDocument(String name, String path, Long size) throws SQLException {
-        String sql = "INSERT INTO documents (name, path, size) VALUES (?, ?, ?) " +
-                "ON CONFLICT (path) DO UPDATE SET parsed_at = CURRENT_TIMESTAMP RETURNING id";
+        try (Connection conn = ConnectionPool.getConnection()) {
+            return saveDocument(conn, name, path, size);
+        }
+    }
 
-        try (Connection conn = ConnectionPool.getConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+    public static Long saveDocument(Connection conn, String name, String path, Long size) throws SQLException {
+        String sql = "INSERT INTO documents (name, path, size) VALUES (?, ?, ?) " +
+                "ON CONFLICT (path) DO UPDATE SET name=EXCLUDED.name, size=EXCLUDED.size, parsed_at = CURRENT_TIMESTAMP RETURNING id";
+
+        try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
 
             pstmt.setString(1, name);
             pstmt.setString(2, path);
@@ -57,11 +62,16 @@ public class ConceptRepository {
      * @throws SQLException При нарушении ограничений целостности СУБД.
      */
     public static Long saveConcept(String value, EntityType type) throws SQLException {
-        String sql = "INSERT INTO concepts (value, type) VALUES (?, ?::concept_type) " +
-                "ON CONFLICT (value) DO UPDATE SET value = EXCLUDED.value RETURNING id";
+        try (Connection conn = ConnectionPool.getConnection()) {
+            return saveConcept(conn, value, type);
+        }
+    }
 
-        try (Connection conn = ConnectionPool.getConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+    public static Long saveConcept(Connection conn, String value, EntityType type) throws SQLException {
+        String sql = "INSERT INTO concepts (value, type) VALUES (?, ?::concept_type) " +
+                "ON CONFLICT (value) DO UPDATE SET type = EXCLUDED.type RETURNING id";
+
+        try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
 
             pstmt.setString(1, value);
             pstmt.setString(2, type.name());
@@ -85,16 +95,52 @@ public class ConceptRepository {
      * @throws SQLException При падении сетевого соединения с PostgreSQL.
      */
     public static void saveOccurrences(Long documentId, Long conceptId, int position) throws SQLException {
-        String sql = "INSERT INTO occurrences (document_id, concept_id, position) VALUES (?, ?, ?) " +
-                "ON CONFLICT (document_id, concept_id, position) DO NOTHING;";
+        try (var connection = ConnectionPool.getConnection(); var batch = occurrences(connection)) {
+            addOccurrence(batch, documentId, conceptId, position);
+            batch.executeBatch();
+        }
+    }
 
-        try (Connection conn = ConnectionPool.getConnection();
-             PreparedStatement pstmt = conn.prepareStatement(sql)) {
+    public static PreparedStatement occurrences(Connection conn) throws SQLException {
+        return conn.prepareStatement("INSERT INTO occurrences (document_id, concept_id, position) VALUES (?, ?, ?) "
+                + "ON CONFLICT (document_id, concept_id, position) DO NOTHING");
+    }
 
-            pstmt.setLong(1, documentId);
-            pstmt.setLong(2, conceptId);
-            pstmt.setInt(3, position);
-            pstmt.executeUpdate();
+    public static void addOccurrence(PreparedStatement batch, long document, long concept, int position)
+            throws SQLException {
+        batch.setLong(1, document);
+        batch.setLong(2, concept);
+        batch.setInt(3, position);
+        batch.addBatch();
+    }
+
+    public static void clearPositions(Connection conn, long document) throws SQLException {
+        try (var statement = conn.prepareStatement("DELETE FROM occurrences WHERE document_id = ?")) {
+            statement.setLong(1, document);
+            statement.executeUpdate();
+        }
+    }
+
+    @FunctionalInterface
+    public interface Transaction<T> {
+        T execute(Connection connection) throws SQLException;
+    }
+
+    public static <T> T inTransaction(Transaction<T> operation) throws SQLException {
+        try (var connection = ConnectionPool.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                T result = operation.execute(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException | Error failure) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollback) {
+                    failure.addSuppressed(rollback);
+                }
+                throw failure;
+            }
         }
     }
 
@@ -107,36 +153,29 @@ public class ConceptRepository {
      * @throws SQLException При падении транзакции (автоматически вызывает rollback).
      */
     public static void saveGraphEdges(List<Edge> edges) throws SQLException {
+        inTransaction(conn -> {
+            saveGraphEdges(conn, edges);
+            return null;
+        });
+    }
+
+    public static void saveGraphEdges(Connection conn, List<Edge> edges) throws SQLException {
         String sql = "INSERT INTO graph_edges (source_concept_id, target_concept_id, weight) VALUES (?, ?, ?) " +
                 "ON CONFLICT (source_concept_id, target_concept_id) DO UPDATE SET weight = EXCLUDED.weight;";
 
-        Connection conn = null;
-        try {
-            conn = ConnectionPool.getConnection();
-            conn.setAutoCommit(false);
-
-            try (PreparedStatement pstmt = conn.prepareStatement(sql)) {
-                for (Edge edge : edges){
-                    pstmt.setLong(1, edge.sourceConceptId());
-                    pstmt.setLong(2, edge.targetConceptId());
-                    pstmt.setDouble(3, edge.weight());
-                    pstmt.addBatch();
+        try (var statement = conn.prepareStatement(sql)) {
+            int pending = 0;
+            for (Edge edge : edges) {
+                statement.setLong(1, edge.sourceConceptId());
+                statement.setLong(2, edge.targetConceptId());
+                statement.setDouble(3, edge.weight());
+                statement.addBatch();
+                if (++pending == 1000) {
+                    statement.executeBatch();
+                    pending = 0;
                 }
-                pstmt.executeBatch();
-                conn.commit();
-
             }
-
-        } catch (SQLException e) {
-            if (conn != null) {
-                conn.rollback();
-            }
-            throw e;
-        } finally {
-            if (conn != null) {
-                conn.setAutoCommit(true);
-                conn.close();
-            }
+            if (pending > 0) statement.executeBatch();
         }
     }
 }

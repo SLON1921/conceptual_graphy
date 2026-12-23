@@ -64,7 +64,7 @@ public class AppConfig {
      *
      * @throws RuntimeException Если файл отсутствует в ресурсах, поврежден или не прошел Fail-Fast валидацию ключей.
      */
-    public static void loadProperties() {
+    public static synchronized void loadProperties() {
         System.out.println("[CONFIG] Чтение конфигурационного файла application.properties...");
 
         try (InputStream input = AppConfig.class.getClassLoader().getResourceAsStream("application.properties")) {
@@ -72,7 +72,17 @@ public class AppConfig {
                 throw new RuntimeException("Критическая ошибка: Файл application.properties не найден в директории resources!");
             }
 
+            properties.clear();
             properties.load(input);
+            String database = System.getProperty("conceptgraph.testDatabase");
+            if (database != null) {
+                String url = properties.getProperty("db.url", "");
+                if (!database.matches("conceptgraph_stab_test_[a-z0-9_]{1,39}")
+                        || !url.matches("jdbc:postgresql://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?/[^/?#]+")) {
+                    throw new IllegalArgumentException("Для тестов нужны локальный PostgreSQL и отдельная тестовая БД");
+                }
+                properties.setProperty("db.url", url.substring(0, url.lastIndexOf('/') + 1) + database);
+            }
 
             // ПРОВЕРКА НА ПУСТОТУ
             validateProperty("db.url");

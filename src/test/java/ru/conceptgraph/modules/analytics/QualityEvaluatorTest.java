@@ -40,4 +40,20 @@ public class QualityEvaluatorTest {
         assertEquals(2.0 / 3.0, metrics.recall(), 0.001);
         assertEquals(2.0 / 3.0, metrics.f1Score(), 0.001);
     }
+
+    @Test
+    void presenceIgnoresOrderLabelsWeightsAndDuplicates() {
+        var evaluator = new QualityEvaluator();
+        var pair = new Edge(1L, 2L, 1);
+        var reverse = new Edge(2L, 1L, .2, "другая");
+        var other = new Edge(1L, 3L, .4);
+        var metrics = evaluator.evaluate(List.of(pair, reverse, other), List.of(reverse, reverse));
+        assertEquals(.5, metrics.precision());
+        assertEquals(1, metrics.recall());
+        assertEquals(2.0 / 3, metrics.f1Score(), 1e-10);
+        var zero = new QualityMetrics(0, 0, 0);
+        assertEquals(zero, evaluator.evaluate(List.of(), List.of(pair)));
+        assertEquals(zero, evaluator.evaluate(List.of(pair), List.of()));
+        assertEquals(zero, evaluator.evaluate(List.of(other), List.of(pair)));
+    }
 }

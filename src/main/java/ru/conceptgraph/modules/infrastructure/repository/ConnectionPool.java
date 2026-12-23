@@ -14,16 +14,7 @@ import static ru.conceptgraph.core.config.AppConfig.*;
  * Реализует высокопроизводительное управление подключениями с помощью библиотеки HikariCP
  * и автоматически управляет миграциями схемы базы данных через Flyway.
  *
- * <p>Класс автоматически инициализирует пул при первом обращении в статическом блоке,
- * считывая параметры конфигурации из файла {@code application.properties}, и выполняет проверку
- * и обновление таблиц БД через Flyway, и предоставляет потокобезопасный доступ к соединениям.</p>
- *
- * <p><b>Примененные оптимизации кэширования для PostgreSQL:</b></p>
- * <ul>
- *   <li>{@code cachePrepStmts} — включено кэширование подготовленных выражений (PreparedStatement)</li>
- *   <li>{@code prepStmtCacheSize} — размер кэша установлен на 250 выражений</li>
- *   <li>{@code prepStmtCacheSqlLimit} — максимальная длина кэшируемого SQL-запроса (2048 символов)</li>
- * </ul>
+ * Пул публикуется после проверки подключения и миграций в SystemPreloader.
  *
  * @author Рома (Разработчик Б — Инфраструктура и БД)
  * @version 1.1
@@ -32,13 +23,14 @@ import static ru.conceptgraph.core.config.AppConfig.*;
 public class ConnectionPool {
 
     /** Экземпляр источника данных HikariCP, разделяемый между всеми потоками приложения */
-    private static final HikariDataSource dataSource;
+    private static volatile HikariDataSource dataSource;
 
     /** Приватный конструктор для предотвращения создания экземпляров утилитарного класса */
     private ConnectionPool() {}
 
-    // Статический блок инициализации пула соединений
-    static {
+    public static synchronized void initialize() {
+        if (dataSource != null && !dataSource.isClosed()) return;
+        HikariDataSource pool = null;
         try {
             HikariConfig config = new HikariConfig();
 
@@ -56,35 +48,39 @@ public class ConnectionPool {
             config.setIdleTimeout(30000);        // 30 секунд удержания простаивающего соединения
             config.setConnectionTimeout(20000);   // 20 секунд ожидания свободного соединения из пула
 
-            // Оптимизация производительности работы с PreparedStatement
-            config.addDataSourceProperty("cachePrepStmts", "true");
-            config.addDataSourceProperty("prepStmtCacheSize", "250");
-            config.addDataSourceProperty("prepStmtCacheSqlLimit", "2048");
+            config.addDataSourceProperty("reWriteBatchedInserts", "true");
 
-            dataSource = new HikariDataSource(config);
+            pool = new HikariDataSource(config);
+            String expected = System.getProperty("conceptgraph.testDatabase");
+            if (expected != null) {
+                try (var connection = pool.getConnection();
+                     var query = connection.createStatement();
+                     var row = query.executeQuery("SELECT current_database(), inet_server_addr() IN ('127.0.0.1', '::1')")) {
+                    if (!row.next() || !expected.equals(row.getString(1)) || !row.getBoolean(2)) {
+                        throw new SQLException("Не подтверждена локальная тестовая БД");
+                    }
+                }
+            }
             System.out.println("[HikariCP] Пул соединений с PostgreSQL успешно запущен.");
 
             System.out.println("[Flyway] Проверка и применение миграций базы данных...");
             Flyway flyway = Flyway.configure()
-                    .dataSource(dataSource)
+                    .dataSource(pool)
                     .locations("classpath:db/migration")
-                    .baselineOnMigrate(true)
+                    .baselineOnMigrate(false)
                     .load();
             flyway.migrate();
+            dataSource = pool;
             System.out.println("[Flyway] Миграции успешно применены. База данных актуальна.");
-        } catch (Exception e) {
-            throw new ExceptionInInitializerError("Ошибка инициализации пула HikariCP: " + e.getMessage());
+        } catch (Exception | LinkageError e) {
+            if (pool != null) pool.close();
+            throw new IllegalStateException("Ошибка подключения PostgreSQL или миграции Flyway ("
+                    + e.getClass().getSimpleName() + ")", e);
         }
     }
 
-    /**
-     * Запрашивает активное соединение с базой данных из пула HikariCP.
-     *
-     * @return Объект {@link Connection} готовый для выполнения SQL-запросов
-     * @throws SQLException Если пул не инициализирован или исчерпан таймаут ожидания соединения
-     */
     public static Connection getConnection() throws SQLException {
-        if (dataSource == null) {
+        if (dataSource == null || dataSource.isClosed()) {
             throw new SQLException("Пул соединений не был инициализирован!");
         }
         return dataSource.getConnection();
@@ -104,7 +100,7 @@ public class ConnectionPool {
      * Корректно останавливает пул соединений HikariCP и закрывает все активные
      * физические подключения к PostgreSQL, предотвращая утечки ресурсов.
      */
-    public static void shutdown(){
+    public static synchronized void shutdown(){
         if (dataSource != null) {
             dataSource.close();
             System.out.println("[HikariCP] Пул соединений успешно остановлен.");

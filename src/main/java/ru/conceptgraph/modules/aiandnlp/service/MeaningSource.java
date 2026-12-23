@@ -1,6 +1,7 @@
 package ru.conceptgraph.modules.aiandnlp.service;
 
 import java.util.List;
+import ru.conceptgraph.modules.infrastructure.service.WikipediaClient;
 
 /**
  * Откуда брать варианты значений слова для HomonymResolver.
@@ -16,8 +17,12 @@ public interface MeaningSource {
      */
     List<HomonymResolver.Meaning> findMeanings(String word);
 
-    /** Число ссылок в статье (для wiki_cache); 0, если источник этого не умеет */
+    /** Число ссылок в статье (для wiki_cache); -1, если источник этого не умеет */
     default int countLinks(String title) {
-        return 0;
+        return -1;
+    }
+
+    default WikipediaClient.WikiData details(HomonymResolver.Meaning meaning) {
+        return new WikipediaClient.WikiData(meaning.url(), meaning.snippet(), countLinks(meaning.title()), -1);
     }
 }

@@ -1,136 +1,191 @@
 package ru.conceptgraph.modules.infrastructure.service;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
+import com.google.gson.Strictness;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
+import java.net.http.*;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 
-/**
- * Инфраструктурный сетевой клиент для интеграции с MediaWiki API Википедии.
- * Отвечает за асинхронный сбор семантических метаданных и статистики понятий.
- *
- * @author Рома (Разработчик Б — Инфраструктура и БД)
- * @version 1.1
- * @since Этап 1
- */
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 public class WikipediaClient {
-
-    /**
-     * Компактная структура данных (Java Record) для передачи результатов.
-     * Служит неизменяемым контейнером-переносчиком данных между слоями бэкенда.
-     * Поля полностью соответствуют требованиям ТЗ и структуре таблицы кэша 'wiki_cache'.
-     */
-    public record WikiData(String url, String snippet, int linksCount, int wordsCount) {}
-
-    private final HttpClient httpClient;
-    private final ObjectMapper objectMapper;
-
-    /**
-     * Конструктор класса. Вызывается автоматически при создании объекта через 'new WikipediaClient()'.
-     * Инициализирует и настраивает внутренние инструменты.
-     */
-    public WikipediaClient() {
-        this.httpClient = HttpClient.newBuilder()
-                // РЕДИРЕКТЫ: Настраиваем автоматическое следование за перенаправлениями сервера.
-                // Если слово передано во множественном числе, Википедия перенаправит на официальную статью в единственном.
-                // Режим NORMAL — промышленный стандарт: он блокирует переходы с безопасного HTTPS на незащищенный HTTP,
-                // полностью закрывая требования ТЗ к надежности и безопасности программного продукта.
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build();
-        this.objectMapper = new ObjectMapper();
-    }
-
-    /**
-     * Асинхронный метод отправки GET-запроса к API Русской Википедии.
-     * Возвращает CompletableFuture — контейнер для результата, который появится в будущем.
-     * Сетевое ожидание переносится в фоновые потоки ForkJoinPool, благодаря чему
-     * главный UI-поток графического интерфейса JavaFX никогда не зависает,
-     * тк все ядра компьютера-1 выделяются под Async, в один под фронт.
-     *
-     * @param concept Проверяемое текстовое понятие (существительное), присланное лингвистическим модулем
-     * @return Асинхронный контейнер с укомплектованным объектом WikiData
-     */
-    public CompletableFuture<WikiData> fetchConceptInfoAsync(String concept) {
-        if (concept == null || concept.isBlank()) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("Понятие не может быть пустым"));
+    public record WikiData(String url, String snippet, int linksCount, int wordsCount, List<String> sources,
+                           Integer externalUrlsCount, List<String> nouns, Instant detailsFetchedAt) {
+        public WikiData {
+            sources = List.copyOf(sources);
+            if (nouns != null) nouns = List.copyOf(nouns);
         }
-         try {
-             // URL-КОДИРОВАНИЕ: Переводим русские буквы и пробелы в безопасный шестнадцатеричный код (процентное кодирование).
-             // В интернет-ссылках (URL) кириллица запрещена.
-             String encodedConcept = URLEncoder.encode(concept.trim(), StandardCharsets.UTF_8);
 
-             // 1. prop=extracts|info|links — просим вернуть краткий текст, общие свойства и внутренние ссылки.
-             // 2. exintro=1 — приказ вырезать основное тело статьи, взяв только преамбулу.
-             // 3. explaintext=1 — полная очистка от HTML-разметки.
-             // 4. exsentences=2 — ограничиваем первыми двумя предложениями.
-             // 5. pllimit=max — требуем выдать абсолютно ВСЕ внутренние ссылки статьи (до 500 шт).
-             String url = "https://wikipedia.org|info|links"
-                     + "&exintro=1&explaintext=1&exsentences=2&pllimit=max"
-                     + "&title=" + encodedConcept;
+        public WikiData(String url, String snippet, int linksCount, int wordsCount, List<String> sources) {
+            this(url, snippet, linksCount, wordsCount, sources, null, null, null);
+        }
 
-             HttpRequest request = HttpRequest.newBuilder()
-                     .uri(URI.create(url))
-                     .GET()
-                     // По строгим правилам Википедии, автоматические программы обязаны представляться и оставлять e-mail разработчика.
-                     // Если удалить эту строку, сервер Википедии заблокирует IP-адрес вашего компьютера.
-                     .header("User-Agent", "ConceptGraphBot/1.0 (roman@conceptgraph.ru)")
-                     .build();
-
-             return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
-                     .thenApply(HttpResponse::body)
-                     .thenApply(jsonBody -> parseWikipediaResponse(jsonBody, concept));
-         } catch (Exception e){
-             return CompletableFuture.failedFuture(e);
-         }
+        public WikiData(String url, String snippet, int linksCount, int wordsCount) {
+            this(url, snippet, linksCount, wordsCount, List.of());
+        }
     }
 
-    /**
-     * Парсинг  и навигация по иерархическому JSON-дереву ответа Википедии через Jackson Databind.
-     * Метод работает в фоновом режиме внутри асинхронного конвейера.
-     */
-    private WikiData parseWikipediaResponse(String jsonBody,String originalConcept) {
+    public static final class BudgetExceededException extends IllegalStateException {
+        BudgetExceededException() {
+            super("Достигнут предел в 48 запросов или 30 секунд с первого HTTP-запроса");
+        }
+    }
+
+    public static final class ArticleNotFoundException extends IllegalStateException {
+        ArticleNotFoundException() {
+            super("Нет статьи");
+        }
+    }
+
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+    private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
+    public static final int SEARCH_LIMIT = 6;
+    private static final int REQUEST_LIMIT = 48;
+    private static final long TIME_LIMIT_NANOS = Duration.ofSeconds(30).toNanos();
+    private final URI endpoint;
+    private final Duration timeout;
+    private final LongSupplier nanoTime;
+    private int calls;
+    private int searchCalls;
+    private long startedAt;
+
+    public WikipediaClient() {
+        this(URI.create("https://ru.wikipedia.org/w/api.php"), Duration.ofSeconds(5));
+    }
+
+    public WikipediaClient(URI endpoint, Duration timeout) {
+        this(endpoint, timeout, System::nanoTime);
+    }
+
+    public WikipediaClient(URI endpoint, Duration timeout, LongSupplier nanoTime) {
+        this.endpoint = endpoint;
+        this.timeout = timeout;
+        this.nanoTime = nanoTime;
+    }
+
+    public synchronized int requests() { return calls; }
+    public synchronized int searchRequests() { return searchCalls; }
+    public synchronized int detailRequests() { return calls - searchCalls; }
+
+    private synchronized Duration startRequest(boolean search) {
+        long now = nanoTime.getAsLong();
+        if (calls >= REQUEST_LIMIT || (calls > 0 && now - startedAt >= TIME_LIMIT_NANOS)) {
+            throw new BudgetExceededException();
+        }
+        if (calls == 0) startedAt = now;
+        calls++;
+        if (search) searchCalls++;
+        return Duration.ofNanos(Math.min(timeout.toNanos(), TIME_LIMIT_NANOS - (now - startedAt)));
+    }
+
+    public static String articleUrl(String title) {
+        return "https://ru.wikipedia.org/wiki/" + URLEncoder.encode(title.replace(' ', '_'), UTF_8).replace("%2F", "/");
+    }
+
+    public static String paragraphs(String extract) {
+        return extract.lines().map(String::strip).filter(s -> !s.isEmpty()).limit(2).collect(Collectors.joining("\n"));
+    }
+
+    public JsonObject search(String term) {
+        return get("generator=search&gsrlimit=" + SEARCH_LIMIT + "&prop=extracts%7Cinfo%7Cpageprops"
+                + "&ppprop=disambiguation&exintro=1&explaintext=1&exlimit=max&gsrsearch=", term, true);
+    }
+
+    public String sourceNamespace() {
+        return endpoint.toString();
+    }
+
+    public static String queryTerm(String term) {
+        return term.strip();
+    }
+
+    private JsonObject get(String params, String term, boolean search) {
+        URI uri = URI.create(endpoint + "?action=query&format=json&" + params + URLEncoder.encode(queryTerm(term), UTF_8));
+        if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
+        var request = HttpRequest.newBuilder(uri).timeout(startRequest(search))
+                .header("User-Agent", "ConceptGraphBot/1.0 (student project)").build();
         try {
-            // Корень дерева
-            JsonNode root = objectMapper.readTree(jsonBody);
-
-            // Если не будет найден такой путь, то вернет заглушку MissingNode.
-            JsonNode pagesNode = root.path("query").path("pages");
-
-            if (pagesNode.isMissingNode() || !pagesNode.fieldNames().hasNext()) {
-                throw new RuntimeException("Статья в Википедии не найдена для понятия: " + originalConcept);
+            var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString(UTF_8));
+            if (response.statusCode() != 200) throw new IllegalStateException("HTTP " + response.statusCode());
+            JsonObject root;
+            try {
+                root = JSON.fromJson(response.body(), JsonObject.class);
+                if (root == null) throw new IllegalStateException();
+            } catch (RuntimeException e) {
+                throw new IllegalStateException("Некорректный JSON Wikipedia", e);
             }
-
-            String pageId = pagesNode.fieldNames().next();
-            JsonNode pageData = pagesNode.get(pageId);
-
-            // Если вы искали абракадабру, Википедия вернет ответ, но запишет в ID маркер "-1".
-            if ("-1".equals(pageId)) {
-                throw new RuntimeException("Статья в Википедии не существует для понятия: " + originalConcept);
-            }
-
-            String title = pageData.path("title").asText();
-            String url = "https://wikipedia.org" + URLEncoder.encode(title, StandardCharsets.UTF_8);
-
-            // Преамбула
-            String snippet = pageData.path("extract").asText("Описание отсутствует").trim();
-
-            int wordsCount = pageData.path("length").asInt(0);
-
-            int linksCount = 0;
-            JsonNode linksNode = pageData.path("links");
-            if (linksNode.isArray()) {
-                linksCount = linksNode.size();
-            }
-            return new WikiData(url, snippet, linksCount, wordsCount);
+            if (root.has("error")) throw new IllegalStateException("Ошибка API Wikipedia");
+            if (!root.has("query") && !root.has("batchcomplete")) throw new IllegalStateException("Нет данных API Wikipedia");
+            return root;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new java.util.concurrent.CancellationException();
         } catch (IOException e) {
-            throw new RuntimeException("Ошибка парсинга JSON-структуры ответа Википедии: " + e.getMessage(), e);
+            throw new IllegalStateException("Wikipedia: " + e.getClass().getSimpleName(), e);
+        }
+    }
+
+    public CompletableFuture<WikiData> fetchConceptInfoAsync(String concept) {
+        return CompletableFuture.supplyAsync(() -> details(concept));
+    }
+
+    public WikiData details(String concept) {
+        if (concept == null || concept.isBlank()) throw new IllegalArgumentException("Пустое понятие");
+        var root = get("prop=extracts%7Clinks%7Cextlinks&explaintext=1&pllimit=max&ellimit=max&titles=", concept, false);
+        if (!root.has("query") || !root.getAsJsonObject("query").has("pages")) {
+            throw new ArticleNotFoundException();
+        }
+        for (var entry : root.getAsJsonObject("query").getAsJsonObject("pages").entrySet()) {
+            var page = entry.getValue().getAsJsonObject();
+            if (page.has("missing") || page.has("invalid")) continue;
+            String title = page.get("title").getAsString();
+            String text = page.has("extract") && page.get("extract").isJsonPrimitive()
+                    && page.getAsJsonPrimitive("extract").isString() ? page.get("extract").getAsString() : null;
+            var continuation = root.getAsJsonObject("continue");
+            var warnings = root.getAsJsonObject("warnings");
+            int chars = text == null || text.isEmpty() || incomplete(continuation, warnings, "excontinue", "extracts")
+                    ? -1 : text.codePointCount(0, text.length());
+            int links = page.has("links") ? page.getAsJsonArray("links").size() : 0;
+            if (incomplete(continuation, warnings, "plcontinue", "links")) links = -1;
+            var sources = new LinkedHashSet<String>();
+            if (page.has("extlinks")) {
+                for (var el : page.getAsJsonArray("extlinks")) {
+                    if (el.isJsonObject() && el.getAsJsonObject().get("*") instanceof JsonPrimitive url
+                            && url.isString() && isExternalUrl(url.getAsString())) {
+                        sources.add(url.getAsString());
+                    }
+                }
+            }
+            Integer externalCount = incomplete(continuation, warnings, "elcontinue", "extlinks") ? null : sources.size();
+            return new WikiData(articleUrl(title), text == null ? "" : paragraphs(text), links, chars,
+                    List.copyOf(sources), externalCount, null, Instant.now());
+        }
+        throw new ArticleNotFoundException();
+    }
+
+    private static boolean incomplete(JsonObject continuation, JsonObject warnings, String token, String module) {
+        return (continuation != null && continuation.has(token)) || (warnings != null && warnings.has(module));
+    }
+
+    private static boolean isExternalUrl(String url) {
+        try {
+            URI uri = URI.create(url);
+            return uri.getRawAuthority() != null
+                    && ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme()));
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 }

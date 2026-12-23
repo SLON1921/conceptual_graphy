@@ -24,23 +24,35 @@ public class DateExtractor {
             Map.entry("октябр", 10), Map.entry("ноябр", 11), Map.entry("декабр", 12)
     );
     private static final String MONTH =
-            "(январ[ьяе]|феврал[ьяе]|марта?|марте|апрел[ьяе]|ма[йяе]|июн[ьяе]|июл[ьяе]|августа?|августе|сентябр[ьяе]|октябр[ьяе]|ноябр[ьяе]|декабр[ьяе])";
+            "(январ[ьяе]|феврал[ьяе]|март[ае]?|апрел[ьяе]|ма[йяе]|июн[ьяе]|июл[ьяе]|август[ае]?|сентябр[ьяе]|октябр[ьяе]|ноябр[ьяе]|декабр[ьяе])";
+    private static final String TOKEN_CHAR = "[\\p{L}\\p{M}\\p{Nd}]";
+    private static final String TOKEN_START = "(?<!" + TOKEN_CHAR + ")";
+    private static final String TOKEN_END = "(?!" + TOKEN_CHAR + ")";
+    private static final String NUMBER_START = TOKEN_START + "(?<!\\p{Nd}[./])";
+    private static final String NUMBER_END = TOKEN_END + "(?![./]\\p{Nd})";
+    private static final String NUMBER = "(\\d++)";
+    private static final String YEAR_WORD = "год[ау]?" + TOKEN_END;
+    private static final String YEAR_SUFFIX = "(?:г\\.|" + YEAR_WORD + ")";
+    // Три и более цифр после месяца считаем кандидатом в год. Более короткое число
+    // становится кандидатом только с суффиксом, иначе оно может быть днём следующей даты.
+    private static final String YEAR_CANDIDATE = "(?:\\d{3,}+|\\d{1,2}+(?=\\s*" + YEAR_SUFFIX + "))";
+    private static final String YEAR_TAIL = "(?:\\s*" + YEAR_SUFFIX + "|" + NUMBER_END + ")";
+    private static final int TEXT_FLAGS = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE;
 
     // 12.10.2026, 1.5.1945, 12/10/2026
     private static final Pattern NUMERIC = Pattern.compile(
-            "(?<!\\d)(\\d{1,2})[./](\\d{1,2})[./](\\d{4})(?!\\d)");
+            NUMBER_START + NUMBER + "[./]" + NUMBER + "[./]" + NUMBER + NUMBER_END);
     // 12 октября 2026 г. / 9 мая 1945 года / 12 октября (без года)
     private static final Pattern DAY_MONTH_YEAR = Pattern.compile(
-            "(?<!\\d)(\\d{1,2})\\s+" + MONTH + "(?:\\s+(\\d{4})(?:\\s*(?:г\\.|года?|году))?)?",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            NUMBER_START + NUMBER + "\\s+" + MONTH + TOKEN_END
+                    + "(?:\\s+(" + YEAR_CANDIDATE + ")" + YEAR_TAIL + "|(?!\\s+" + YEAR_CANDIDATE + "))",
+            TEXT_FLAGS);
     // октябрь 2026 / в мае 1945 г.
     private static final Pattern MONTH_YEAR = Pattern.compile(
-            "(?<![\\p{L}\\d])" + MONTH + "\\s+(\\d{4})(?:\\s*(?:г\\.|года?|году))?",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            TOKEN_START + MONTH + "\\s+" + NUMBER + YEAR_TAIL, TEXT_FLAGS);
     // 1941 год / в 1812 г. / 2026 году — голое число без «год» не берём, это может быть что угодно
     private static final Pattern YEAR = Pattern.compile(
-            "(?<!\\d)(\\d{3,4})\\s*(?:г\\.|гг\\.|год[уа]?(?![\\p{L}]))",
-            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            NUMBER_START + "(\\d{3,4})\\s*(?:гг?\\.|" + YEAR_WORD + ")", TEXT_FLAGS);
 
     public List<DateMention> extractDates(String text) {
         List<DateMention> result = new ArrayList<>();
@@ -50,33 +62,43 @@ public class DateExtractor {
 
         // Порядок важен: сначала полные даты, потом короткие. Короткий шаблон не должен
         // ещё раз найти «2026 г.» внутри уже найденного «12 октября 2026 г.»
+        var occupied = new java.util.BitSet();
         Matcher m = NUMERIC.matcher(text);
         while (m.find()) {
-            int day = Integer.parseInt(m.group(1));
-            int month = Integer.parseInt(m.group(2));
-            if (isValid(day, month)) {
-                add(result, m, String.format("%s-%02d-%02d", m.group(3), month, day));
+            int day = component(m.group(1));
+            int month = component(m.group(2));
+            if (isValid(day, month, m.group(3))) {
+                add(result, occupied, m, String.format("%s-%02d-%02d", m.group(3), month, day));
+            } else {
+                occupied.set(m.start(), m.end());
             }
         }
 
         m = DAY_MONTH_YEAR.matcher(text);
         while (m.find()) {
-            int day = Integer.parseInt(m.group(1));
+            int day = component(m.group(1));
             int month = monthNumber(m.group(2));
-            if (isValid(day, month)) {
+            if (isValid(day, month, m.group(3))) {
                 String year = m.group(3) != null ? m.group(3) : "????";
-                add(result, m, String.format("%s-%02d-%02d", year, month, day));
+                add(result, occupied, m, String.format("%s-%02d-%02d", year, month, day));
+            } else {
+                occupied.set(m.start(), m.end());
             }
         }
 
         m = MONTH_YEAR.matcher(text);
         while (m.find()) {
-            add(result, m, String.format("%s-%02d", m.group(2), monthNumber(m.group(1))));
+            if (isValidYear(m.group(2))) {
+                add(result, occupied, m, String.format("%s-%02d", m.group(2), monthNumber(m.group(1))));
+            } else {
+                occupied.set(m.start(), m.end());
+            }
         }
 
         m = YEAR.matcher(text);
         while (m.find()) {
-            add(result, m, m.group(1));
+            String year = m.group(1);
+            if (Integer.parseInt(year) > 0) add(result, occupied, m, year);
         }
 
         result.sort(Comparator.comparingInt(DateMention::startChar));
@@ -84,13 +106,11 @@ public class DateExtractor {
     }
 
     /** Добавляет дату, если она не пересекается с уже найденной (более полной) */
-    private void add(List<DateMention> result, Matcher m, String normalized) {
-        for (DateMention existing : result) {
-            if (m.start() < existing.endChar() && existing.startChar() < m.end()) {
-                return;
-            }
-        }
-        result.add(new DateMention(m.group().trim(), normalized, m.start(), m.end()));
+    private void add(List<DateMention> result, java.util.BitSet occupied, Matcher m, String normalized) {
+        int next = occupied.nextSetBit(m.start());
+        if (next >= 0 && next < m.end()) return;
+        occupied.set(m.start(), m.end());
+        result.add(new DateMention(m.group(), normalized, m.start(), m.end()));
     }
 
     private int monthNumber(String word) {
@@ -105,7 +125,17 @@ public class DateExtractor {
         return best == null ? 0 : MONTHS.get(best);
     }
 
-    private boolean isValid(int day, int month) {
-        return day >= 1 && day <= 31 && month >= 1 && month <= 12;
+    private boolean isValid(int day, int month, String year) {
+        if (year != null && !isValidYear(year)) return false;
+        int y = year == null ? 2000 : Integer.parseInt(year);
+        return month >= 1 && month <= 12 && java.time.YearMonth.of(y, month).isValidDay(day);
+    }
+
+    private static boolean isValidYear(String year) {
+        return year.length() == 4 && !year.equals("0000");
+    }
+
+    private static int component(String digits) {
+        return digits.length() <= 2 ? Integer.parseInt(digits) : 0;
     }
 }

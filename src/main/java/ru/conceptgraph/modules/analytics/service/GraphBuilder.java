@@ -1,15 +1,14 @@
 package ru.conceptgraph.modules.analytics.service;
 
 import ru.conceptgraph.shared.Edge;
-import ru.conceptgraph.shared.ConceptEntity; // Используется в логике сопоставления, если необходимо
 
 import java.util.*;
 
 
 public class GraphBuilder {
 
-    // Вспомогательный класс для удобного представления вхождения понятия в коде расчетного движка
-    public static record OccurrenceInfo(Long conceptId, int charPosition) {}
+    /** Индекс слова в основном тексте одного документа, начиная с нуля. */
+    public record OccurrenceInfo(Long conceptId, int wordIndex) {}
 
     /**
      * Построение списка ребер графа для конкретного документа.
@@ -31,9 +30,8 @@ public class GraphBuilder {
             return Collections.emptyList();
         }
 
-        // 1. Сортируем вхождения по их абсолютной символьной позиции в документе
         List<OccurrenceInfo> sortedOccurrences = new ArrayList<>(occurrences);
-        sortedOccurrences.sort(Comparator.comparingInt(OccurrenceInfo::charPosition));
+        sortedOccurrences.sort(Comparator.comparingInt(OccurrenceInfo::wordIndex));
 
         // Карта для агрегации весов между парами вершин (чтобы не дублировать ребра A->B и B->A)
         // Ключ: уникальный идентификатор пары (комбинация меньшего и большего ID)
@@ -46,48 +44,20 @@ public class GraphBuilder {
             for (int j = i + 1; j < sortedOccurrences.size(); j++) {
                 OccurrenceInfo occB = sortedOccurrences.get(j);
 
-                // Если это вхождения одного и того же понятия, ребро не создаем
-                if (occA.conceptId().equals(occB.conceptId())) {
-                    continue;
+                long distance = (long) occB.wordIndex() - occA.wordIndex();
+                if (distance > wordThresholdN) break;
+                if (occA.conceptId().equals(occB.conceptId())) continue;
+
+                double baseWeight = 1.0 / (1.0 + distance);
+                if (indexConceptIds != null && indexConceptIds.contains(occA.conceptId())
+                        && indexConceptIds.contains(occB.conceptId())) {
+                    baseWeight *= boostFactor;
                 }
 
-                // Базовый вес ребра по формуле из ТЗ: distance(A, B) = |position(A) - position(B)|
-                // Вычисляем абсолютное символьное расстояние
-                int charDistance = Math.abs(occA.charPosition() - occB.charPosition());
-
-                // Переводим символьное расстояние в примерное расстояние в словах.
-                // Принимаем среднюю длину слова со средним пробелом за 6 символов (эмпирическая константа лингвистического анализа)
-                double distanceInWords = charDistance / 6.0;
-
-                // Проверяем пространственный порог N слов
-                if (distanceInWords <= wordThresholdN) {
-
-                    // Вычисляем базовый вес. Чем ближе слова друг к другу, тем выше должна быть "сила связи".
-                    // Поскольку ТЗ просит использовать формулу расстояния, мы сохраняем дистанцию,
-                    // но для GraphStream "сила" связи обычно инвертирована, либо мы аккумулируем чистый показатель.
-                    // Реализуем математически корректную аккумуляцию базового веса:
-                    double baseWeight = 1.0 / (distanceInWords + 1.0);
-
-                    // Динамическое усиление: если ОБА понятия присутствуют в вырезанном предметном указателе
-                    if (indexConceptIds != null &&
-                            indexConceptIds.contains(occA.conceptId()) &&
-                            indexConceptIds.contains(occB.conceptId())) {
-                        baseWeight *= boostFactor; // Пропорционально увеличиваем вес ребра
-                    }
-
-                    // Формируем детерминированный ключ пары (меньший_id : больший_id)
-                    long minId = Math.min(occA.conceptId(), occB.conceptId());
-                    long maxId = Math.max(occA.conceptId(), occB.conceptId());
-                    String pairKey = minId + "_" + maxId;
-
-                    // Добавляем вес в карту
-                    edgeMap.computeIfAbsent(pairKey, k -> new EdgeAccumulator(minId, maxId))
-                            .addWeight(baseWeight);
-                } else {
-                    // Так как список отсортирован по позициям, если мы вышли за пределы порога по расстоянию,
-                    // для текущего occA дальнейшие occB также будут слишком далеко. Из оптимизации — выходим во внутреннем цикле.
-                    break;
-                }
+                long minId = Math.min(occA.conceptId(), occB.conceptId());
+                long maxId = Math.max(occA.conceptId(), occB.conceptId());
+                String pairKey = minId + "_" + maxId;
+                edgeMap.computeIfAbsent(pairKey, k -> new EdgeAccumulator(minId, maxId)).addWeight(baseWeight);
             }
         }
 

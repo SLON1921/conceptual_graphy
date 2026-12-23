@@ -67,6 +67,7 @@ public class ResultTabs {
     private final Tab errorsTab;
 
     private Consumer<Long> onSelect = id -> { };
+    private long logRequest;
     private boolean selecting; // выбор из кода, а не кликом: не зовём onSelect
 
     public ResultTabs(TextArea logArea, GraphView.Theme theme) {
@@ -182,8 +183,22 @@ public class ResultTabs {
         }
     }
 
+    public void clear() {
+        logRequest++;
+        conceptSource.clear();
+        documentsTable.getItems().clear();
+        datesTable.getItems().clear();
+        errorsList.getItems().clear();
+        errorsTab.setText("Ошибки");
+        statTiles.getChildren().clear();
+        typesChart.getData().clear();
+        topChart.getData().clear();
+        stagesChart.getData().clear();
+    }
+
     /** Заполняет все вкладки; вызывать в потоке JavaFX */
     public void show(ConceptGraphPipeline.Result result) {
+        logRequest++;
         List<ConceptRow> rows = new ArrayList<>();
         for (ConceptEntity node : result.nodes()) {
             rows.add(new ConceptRow(node.id(), node.value(), node.type(),
@@ -253,9 +268,11 @@ public class ResultTabs {
                 tile("Вхождений", String.valueOf(mentions)),
                 tile("Связей", String.valueOf(result.edges().size())),
                 tile("Дат", String.valueOf(result.dates().size())),
+                tile("Нет статьи", String.valueOf(result.errors().stream().filter(e -> e.startsWith("[Нет статьи]")).count())),
+                tile("Сбоев Wikipedia", String.valueOf(result.errors().stream().filter(e -> e.startsWith("[Википедия]")).count())),
                 tile("Ошибок", String.valueOf(result.errors().size())),
                 tile("Время этапов", String.format(Locale.forLanguageTag("ru"), "%.1f с", totalMillis / 1000.0)),
-                tile("Сохранено в БД", result.savedToDb() ? "да" : "нет"));
+                tile("Сохранено в БД", result.savedToDb() ? "да" : "не подтверждено, ID локальные"));
 
         Map<EntityType, Integer> byType = new EnumMap<>(EntityType.class);
         for (ConceptEntity node : result.nodes()) {
@@ -318,6 +335,7 @@ public class ResultTabs {
     }
 
     private void loadFailuresFromDb() {
+        long request = ++logRequest;
         errorsList.setItems(FXCollections.observableArrayList("Загрузка..."));
         Thread loader = new Thread(() -> {
             List<String> lines = new ArrayList<>();
@@ -331,7 +349,9 @@ public class ResultTabs {
             } catch (Throwable e) {
                 lines.add("Не удалось прочитать журнал: " + e.getMessage());
             }
-            Platform.runLater(() -> errorsList.setItems(FXCollections.observableArrayList(lines)));
+            Platform.runLater(() -> {
+                if (request == logRequest) errorsList.setItems(FXCollections.observableArrayList(lines));
+            });
         });
         loader.setDaemon(true);
         loader.start();

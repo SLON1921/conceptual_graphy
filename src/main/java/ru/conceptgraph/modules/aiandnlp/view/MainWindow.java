@@ -220,7 +220,6 @@ public class MainWindow {
         File folder = folderChooser.showDialog(owner);
         if (folder != null) {
             folderChooser.setInitialDirectory(folder.getParentFile());
-            pathField.setText(folder.getAbsolutePath());
             openFolder(folder);
         }
     }
@@ -293,7 +292,7 @@ public class MainWindow {
         graphView = new GraphView(theme);
         graphView.setOnSelect(this::selectConcept);
         graphView.setOnStats(stats -> countsText.setText(stats[1] == 0 ? ""
-                : stats[0] + " из " + stats[1] + " понятий · " + stats[2] + " связей"));
+                : stats[0] + " из " + conceptsById.size() + " понятий · " + stats[2] + " из " + shownEdges.size() + " связей"));
 
         StackPane canvasPane = new StackPane(graphView);
         canvasPane.getStyleClass().add("canvas-pane");
@@ -480,62 +479,62 @@ public class MainWindow {
 
     // ---------------- дерево файлов ----------------
 
-    private void openFolder(File folder) {
-        currentFolder = folder;
-        selectedFile = null;
-        TreeItem<File> rootItem = createTreeNodes(folder);
-        rootItem.setExpanded(true);
-        fileTree.setRoot(rootItem);
-        int[] counts = countFiles(folder);
-        filesLabel.setText("ФАЙЛЫ · " + counts[0] + " ИЗ " + counts[1]);
-        logArea.setText("Папка: " + folder.getAbsolutePath() + "\n");
-        updateButtons();
-    }
-
-    private TreeItem<File> createTreeNodes(File file) {
-        TreeItem<File> item = new TreeItem<>(file);
-        File[] children = file.listFiles();
-        if (children == null) {
+    private record FolderEntry(File file, List<FolderEntry> children) {
+        TreeItem<File> toTree() {
+            TreeItem<File> item = new TreeItem<>(file);
+            for (var child : children) item.getChildren().add(child.toTree());
+            item.setExpanded(true);
             return item;
         }
-        // сначала папки, потом файлы, по алфавиту
-        Arrays.sort(children, Comparator.comparing((File f) -> !f.isDirectory())
-                .thenComparing(f -> f.getName().toLowerCase(Locale.ROOT)));
-        for (File child : children) {
-            if (child.isHidden() || child.getName().startsWith(".") || child.getName().startsWith("~$")) {
-                continue;
-            }
-            if (child.isDirectory()) {
-                TreeItem<File> sub = createTreeNodes(child);
-                sub.setExpanded(true);
-                item.getChildren().add(sub);
-            } else {
-                item.getChildren().add(new TreeItem<>(child));
-            }
-        }
-        return item;
     }
 
-    /** {поддерживаемых файлов, всех файлов} в папке и подпапках */
-    private static int[] countFiles(File folder) {
-        int[] counts = new int[2];
-        File[] children = folder.listFiles();
-        if (children == null) {
-            return counts;
+    private long folderRequest;
+
+    private void openFolder(File folder) {
+        if (worker != null) {
+            log("Дождитесь окончания анализа или отмените его перед сменой папки.");
+            return;
         }
-        for (File child : children) {
-            if (child.isDirectory()) {
-                int[] sub = countFiles(child);
-                counts[0] += sub[0];
-                counts[1] += sub[1];
-            } else if (!child.isHidden() && !child.getName().startsWith(".") && !child.getName().startsWith("~$")) {
-                counts[1]++;
-                if (SupportedFormats.isSupported(child)) {
-                    counts[0]++;
+        long request = ++folderRequest;
+        currentFolder = null;
+        selectedFile = null;
+        clearResult();
+        fileTree.setRoot(null);
+        pathField.setText(folder.getAbsolutePath());
+        filesLabel.setText("Чтение папки…");
+        updateButtons();
+        Thread.startVirtualThread(() -> {
+            int[] counts = new int[2];
+            FolderEntry root = scanFolder(folder, counts);
+            Platform.runLater(() -> {
+                if (request != folderRequest) return;
+                currentFolder = folder;
+                fileTree.setRoot(root.toTree());
+                filesLabel.setText("ФАЙЛЫ · " + counts[0] + " ИЗ " + counts[1]);
+                logArea.setText("Папка: " + folder.getAbsolutePath() + "\n");
+                updateButtons();
+            });
+        });
+    }
+
+    private static FolderEntry scanFolder(File folder, int[] counts) {
+        List<FolderEntry> entries = new ArrayList<>();
+        File[] children = folder.listFiles();
+        if (children != null) {
+            Arrays.sort(children, Comparator.comparing((File f) -> !f.isDirectory())
+                    .thenComparing(f -> f.getName().toLowerCase(Locale.ROOT)));
+            for (File child : children) {
+                if (AnalysisService.skipEntry(child)) continue;
+                if (child.isDirectory()) {
+                    entries.add(scanFolder(child, counts));
+                } else {
+                    entries.add(new FolderEntry(child, List.of()));
+                    counts[1]++;
+                    if (SupportedFormats.isSupported(child)) counts[0]++;
                 }
             }
         }
-        return counts;
+        return new FolderEntry(folder, entries);
     }
 
     /** Строка дерева: имя файла и его формат; неподдерживаемые приглушены */
@@ -577,12 +576,14 @@ public class MainWindow {
         if (currentFolder == null) {
             return;
         }
-        runAnalysis("папка " + currentFolder.getName(), AnalysisService.supportedFiles(currentFolder));
+        File folder = currentFolder;
+        runAnalysis("папка " + folder.getName(), () -> AnalysisService.supportedFiles(folder));
     }
 
     private void analyzeFile() {
         if (selectedFile != null) {
-            runAnalysis(selectedFile.getName(), List.of(selectedFile));
+            File file = selectedFile;
+            runAnalysis(file.getName(), () -> List.of(file));
         }
     }
 
@@ -598,18 +599,31 @@ public class MainWindow {
         graphModeBox.setDisable(busy || lastResult == null);
     }
 
-    private void runAnalysis(String title, List<File> files) {
-        if (worker != null) {
-            return;
-        }
+    private void clearResult() {
+        setStatus(dbDot, dbText, "warn", "БД: нет результата", "Нет результата текущего анализа");
+        typeChips.forEach((type, chip) -> chip.setText(GraphView.typeName(type)));
+        lastResult = null;
+        comparison = null;
+        meaningEdges = null;
+        shownEdges = List.of();
+        setGraphMode(MODE_DISTANCE);
+        conceptsById.clear();
+        graphView.setResult(GraphView.computeLayout(List.of(), Map.of(), List.of()), Map.of(), List.of());
+        resultTabs.clear();
+        showCard(null);
+    }
+
+    private void runAnalysis(String title, java.util.function.Supplier<List<File>> selection) {
+        if (worker != null) return;
+        clearResult();
         AnalysisService service = new AnalysisService();
         analysis = service;
         boolean useWikipedia = wikiCheckBox.isSelected();
         long started = System.currentTimeMillis();
 
-        logArea.appendText("\n— Анализ: " + title + " (" + files.size() + " файлов) —\n");
+        logArea.appendText("\n— Анализ: " + title + " —\n");
         progressBar.setProgress(0);
-        progressText.setText("Текст: 0 из " + files.size());
+        progressText.setText("Чтение файлов…");
         cancelButton.setDisable(false);
 
         // Окно рисует прогресс; сама работа — в AnalysisService
@@ -638,6 +652,7 @@ public class MainWindow {
 
         worker = new Thread(() -> {
             try {
+                List<File> files = selection.get();
                 ConceptGraphPipeline.Result result = service.analyze(files, useWikipedia, progress);
                 if (result == null) {
                     finish("Анализ отменён", 0);
@@ -649,9 +664,16 @@ public class MainWindow {
                     return;
                 }
                 double seconds = (System.currentTimeMillis() - started) / 1000.0;
-                int documents = files.size();
-                Platform.runLater(() -> showResult(result, layout));
-                finish(String.format(Locale.forLanguageTag("ru"), "Готово · %d док. за %.1f с", documents, seconds), 1);
+                Platform.runLater(() -> {
+                    if (service.isCancelled()) {
+                        finish("Анализ отменён", 0);
+                        return;
+                    }
+                    showResult(result, layout);
+                    String status = result.errors().isEmpty() ? "Готово" : "С предупреждениями";
+                    finish(String.format(Locale.forLanguageTag("ru"), "%s · %d из %d док. за %.1f с",
+                            status, result.documents().size(), files.size(), seconds), 1);
+                });
             } catch (Throwable e) {
                 log("[Ошибка]: " + e.getMessage());
                 finish("Ошибка: " + e.getMessage(), 0);
@@ -672,15 +694,17 @@ public class MainWindow {
     }
 
     private void finish(String status, double progress) {
-        Platform.runLater(() -> {
-            worker = null;
-            analysis = null;
-            semantic = null;
-            progressBar.setProgress(progress);
-            progressText.setText(status);
-            cancelButton.setDisable(true);
-            updateButtons();
-        });
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(() -> finish(status, progress));
+            return;
+        }
+        worker = null;
+        analysis = null;
+        semantic = null;
+        progressBar.setProgress(progress);
+        progressText.setText(status);
+        cancelButton.setDisable(true);
+        updateButtons();
     }
 
     private void showResult(ConceptGraphPipeline.Result result, GraphView.Layout layout) {
@@ -707,7 +731,7 @@ public class MainWindow {
         graphView.setResult(layout, result.frequency(), result.edges());
         resultTabs.show(result);
         setStatus(dbDot, dbText, result.savedToDb() ? "ok" : "bad",
-                result.savedToDb() ? "БД: сохранено" : "БД недоступна",
+                result.savedToDb() ? "БД: сохранено" : "БД: сохранение не подтверждено",
                 result.savedToDb() ? "Результаты сохранены в PostgreSQL" : "Граф строится без сохранения, ID локальные");
         selectConcept(null);
     }
@@ -740,7 +764,7 @@ public class MainWindow {
         Thread layouter = new Thread(() -> {
             GraphView.Layout layout = GraphView.computeLayout(result.nodes(), result.frequency(), edges);
             Platform.runLater(() -> {
-                if (result != lastResult) {
+                if (result != lastResult || !mode.equals(graphModeBox.getValue())) {
                     return; // пока считали, запустили новый анализ
                 }
                 shownEdges = edges;
@@ -803,14 +827,19 @@ public class MainWindow {
                         cmp.meaningAlsoInDistancePercent(), cmp.similarityPercent()));
                 double seconds = (System.currentTimeMillis() - started) / 1000.0;
                 Platform.runLater(() -> {
+                    if (engine.isCancelled()) {
+                        setGraphMode(MODE_DISTANCE);
+                        finish("Смысловой граф отменён", 0);
+                        return;
+                    }
                     if (result == lastResult) {
                         meaningEdges = edges;
                         comparison = cmp;
                         showGraphMode();
                     }
+                    finish(String.format(Locale.forLanguageTag("ru"), "Смысловой граф · %d связей за %.1f с",
+                            edges.size(), seconds), 1);
                 });
-                finish(String.format(Locale.forLanguageTag("ru"), "Смысловой граф · %d связей за %.0f с",
-                        edges.size(), seconds), 1);
             } catch (Throwable e) {
                 log("[Смысл][Ошибка]: " + e.getMessage());
                 Platform.runLater(() -> setGraphMode(MODE_DISTANCE));
@@ -906,7 +935,24 @@ public class MainWindow {
         scroll.setPrefViewportHeight(Math.min(130, Math.max(20, links.size() * 22)));
         scroll.getStyleClass().add("links-scroll");
 
-        card.getChildren().addAll(head, kv, linksLabel, scroll);
+        card.getChildren().addAll(head, kv);
+        var article = lastResult.articles().get(concept.id());
+        if (article != null) {
+            addRow(kv, 3, "Символов в полном тексте", article.wordsCount() < 0 ? "неизвестно" : String.valueOf(article.wordsCount()));
+            addRow(kv, 4, "Внутренних ссылок", article.linksCount() < 0 ? "неизвестно" : String.valueOf(article.linksCount()));
+            String externalCount = article.externalUrlsCount() == null ? "неизвестно" : article.externalUrlsCount().toString();
+            addRow(kv, 5, "Внешние URL статьи", externalCount);
+            String externalUrls = article.sources().isEmpty() ? ""
+                    : "\nВнешние URL статьи" + (article.externalUrlsCount() == null ? " (неполный список)" : "")
+                    + "\n" + String.join("\n", article.sources());
+            TextArea info = new TextArea(article.url() + "\n" + article.snippet()
+                    + externalUrls);
+            info.setWrapText(true);
+            info.setEditable(false);
+            info.setPrefRowCount(5);
+            card.getChildren().add(info);
+        }
+        card.getChildren().addAll(linksLabel, scroll);
     }
 
     private static void addRow(GridPane grid, int row, String key, String value) {
@@ -952,6 +998,7 @@ public class MainWindow {
     }
 
     private void savePng(Window owner) {
+        if (lastResult == null) return;
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Сохранить граф");
         chooser.setInitialFileName("граф.png");
@@ -984,8 +1031,26 @@ public class MainWindow {
         if (file == null) {
             return;
         }
-        List<ConceptEntity> nodes = new ArrayList<>(lastResult.nodes());
-        Map<Long, Integer> frequency = lastResult.frequency();
+        var result = lastResult;
+        Thread.startVirtualThread(() -> {
+            try {
+                writeCsv(file, result);
+                exportStatus(result, "Понятия сохранены: " + file.getName() + " (" + result.nodes().size() + ")");
+            } catch (IOException e) {
+                exportStatus(result, "Не удалось сохранить CSV: " + e.getMessage());
+            }
+        });
+    }
+
+    private void exportStatus(ConceptGraphPipeline.Result result, String status) {
+        Platform.runLater(() -> {
+            if (worker == null && lastResult == result) progressText.setText(status);
+        });
+    }
+
+    static void writeCsv(File file, ConceptGraphPipeline.Result result) throws IOException {
+        List<ConceptEntity> nodes = new ArrayList<>(result.nodes());
+        Map<Long, Integer> frequency = result.frequency();
         nodes.sort((a, b) -> Integer.compare(frequency.getOrDefault(b.id(), 0), frequency.getOrDefault(a.id(), 0)));
         try (BufferedWriter out = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8)) {
             out.write('\uFEFF');
@@ -996,9 +1061,6 @@ public class MainWindow {
                         + frequency.getOrDefault(c.id(), 0));
                 out.newLine();
             }
-            progressText.setText("Понятия сохранены: " + file.getName() + " (" + nodes.size() + ")");
-        } catch (IOException e) {
-            progressText.setText("Не удалось сохранить CSV: " + e.getMessage());
         }
     }
 

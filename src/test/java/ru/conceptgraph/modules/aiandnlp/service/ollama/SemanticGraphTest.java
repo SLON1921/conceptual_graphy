@@ -24,6 +24,11 @@ class SemanticGraphTest {
     }
 
     @Test
+    void invalidChunkSizeIsRejected() {
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> TextChunker.split("текст", 0));
+    }
+
+    @Test
     void hugeParagraphIsCutByWords() {
         String text = "a b c d e f g h i j";
         List<TextChunker.Chunk> chunks = TextChunker.split(text, 4);

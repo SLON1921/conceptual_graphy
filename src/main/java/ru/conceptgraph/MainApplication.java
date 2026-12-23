@@ -4,13 +4,13 @@ import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.stage.Stage;
 
-import ru.conceptgraph.core.config.AppConfig;
+import ru.conceptgraph.modules.infrastructure.repository.ConnectionPool;
 import ru.conceptgraph.core.errors.AppExceptionHandler;
 import ru.conceptgraph.core.preloader.SystemPreloader;
 import ru.conceptgraph.modules.aiandnlp.view.MainWindow;
 
 /**
- * Точка входа: автотесты, потом SystemPreloader проверяет Java, настройки и PostgreSQL,
+ * Точка входа: SystemPreloader проверяет Java, настройки и PostgreSQL,
  * потом открывается главное окно. Само окно — в MainWindow.
  */
 public class MainApplication extends Application {
@@ -25,37 +25,29 @@ public class MainApplication extends Application {
             // Окно прелоадера закроется раньше, чем откроется наше: без этого JavaFX решит, что окон нет, и выйдет
             Platform.setImplicitExit(false);
             SystemPreloader.awaitChecks();
+        } else {
+            SystemPreloader.checkReadiness();
         }
     }
 
     @Override
     public void start(Stage stage) {
-        // Настройки БД из application.properties: без этого пул соединений не стартует.
-        // Если файла нет, окно всё равно открываем — граф построится без сохранения в БД.
-        try {
-            AppConfig.loadProperties();
-        } catch (RuntimeException e) {
-            System.err.println("[CONFIG] " + e.getMessage());
-        }
-
+        Thread.setDefaultUncaughtExceptionHandler(new AppExceptionHandler());
         new MainWindow(stage).show();
         Platform.setImplicitExit(true);
     }
 
+    @Override
+    public void stop() {
+        ConnectionPool.shutdown();
+    }
+
     public static void main(String[] args) {
-        System.out.println("[SYSTEM] Запуск режима автоматического самотестирования (Self-test mode)...");
-        boolean testsPassed = runSelfTests();
-
-        if (!testsPassed) {
-            System.err.println("[CRITICAL ERROR] Автотесты не пройдены! Запуск графического интерфейса заблокирован.");
-            System.exit(1); // Аварийно выключаем программу, не открывая окно
+        if (java.util.Arrays.asList(args).contains("--self-test")) {
+            if (!runSelfTests()) System.exit(1);
+            return;
         }
-        System.out.println("[SYSTEM] Все автотесты из src/tests успешно пройдены.");
-        // Кастомный перехватчик необработанных ошибок
-        Thread.setDefaultUncaughtExceptionHandler(new AppExceptionHandler());
-
-        // Регистрируем SystemPreloader: JavaFX покажет его до главного окна
-        System.setProperty("javafx.preloader", "ru.conceptgraph.core.preloader.SystemPreloader");
+        System.setProperty("javafx.preloader", SystemPreloader.class.getName());
         launch(args);
     }
 
@@ -64,6 +56,8 @@ public class MainApplication extends Application {
             org.junit.platform.launcher.LauncherDiscoveryRequest request =
                     org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder.request()
                             .selectors(org.junit.platform.engine.discovery.DiscoverySelectors.selectPackage("ru.conceptgraph"))
+                            .filters(org.junit.platform.engine.discovery.ClassNameFilter.includeClassNamePatterns(
+                                    org.junit.platform.engine.discovery.ClassNameFilter.STANDARD_INCLUDE_PATTERN))
                             .build();
 
             org.junit.platform.launcher.Launcher launcher =
@@ -84,7 +78,8 @@ public class MainApplication extends Application {
             System.out.printf("[SELF-TEST] Успешно: %d%n", summary.getTestsSucceededCount());
             System.out.printf("[SELF-TEST] Сбоев: %d%n", summary.getTestsFailedCount());
 
-            if (summary.getTestsFailedCount() > 0) {
+            if (summary.getTestsSucceededCount() == 0 || summary.getTotalFailureCount() != 0
+                    || summary.getTestsAbortedCount() != 0 || summary.getContainersAbortedCount() != 0) {
                 System.err.println("[SELF-TEST] Детализация ошибок выполнения тестов:");
                 summary.printFailuresTo(new java.io.PrintWriter(System.err));
                 return false;
