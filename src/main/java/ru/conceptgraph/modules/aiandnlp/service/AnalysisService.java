@@ -1,12 +1,17 @@
 package ru.conceptgraph.modules.aiandnlp.service;
 
 import ru.conceptgraph.core.errors.AppExceptionHandler;
+import ru.conceptgraph.modules.infrastructure.repository.ConceptRepository;
+import ru.conceptgraph.modules.infrastructure.repository.ConnectionPool;
 import ru.conceptgraph.modules.infrastructure.service.TikaParserEngine;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Анализ файлов без окна: текст из файлов, потом понятия, типы, БД и связи.
@@ -26,12 +31,26 @@ public class AnalysisService {
         void log(String line);
     }
 
-    private final java.util.function.Supplier<MeaningSource> sources;
+    private final Supplier<MeaningSource> sources;
+    private final ConceptRepository.ConnectionProvider connections;
+    private final AppExceptionHandler exceptionHandler;
 
     public AnalysisService() { this(WikipediaMeaningSource::new); }
 
-    AnalysisService(java.util.function.Supplier<MeaningSource> sources) {
+    AnalysisService(Supplier<MeaningSource> sources) {
+        this(sources, ConnectionPool::getConnection, new AppExceptionHandler());
+    }
+
+    public static AnalysisService forUploads(ConceptRepository.ConnectionProvider connections) {
+        return new AnalysisService(() -> { throw new IllegalStateException("Wikipedia is unavailable for uploads"); },
+                connections, null);
+    }
+
+    private AnalysisService(Supplier<MeaningSource> sources, ConceptRepository.ConnectionProvider connections,
+                            AppExceptionHandler exceptionHandler) {
         this.sources = sources;
+        this.connections = connections;
+        this.exceptionHandler = exceptionHandler;
     }
 
     private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -52,7 +71,25 @@ public class AnalysisService {
      */
     public ConceptGraphPipeline.Result analyze(List<File> files, boolean useWikipedia, Progress progress) {
         if (isCancelled()) return null;
-        files = files.stream().map(f -> f.toPath().toAbsolutePath().normalize().toFile()).distinct().toList();
+        return analyzeFiles(files.stream().map(f -> f.toPath().toAbsolutePath().normalize().toFile()).distinct()
+                .map(f -> new SourceFile(f, f.getName(), f.getAbsolutePath())).toList(), useWikipedia, progress);
+    }
+
+    /** Храним ключ загрузки в существующем documents.path, пока действует схема CG-12. */
+    public ConceptGraphPipeline.Result analyzeUpload(Path file, String displayName, UUID id, Progress progress) {
+        return analyzeFiles(List.of(new SourceFile(file.toFile(), displayName, "upload:" + id)), false, progress);
+    }
+
+    private record SourceFile(File file, String name, String storageKey) {}
+
+    public static final class NoReadableDocumentsException extends IllegalArgumentException {
+        private NoReadableDocumentsException() {
+            super("Нет документов с доступным текстом");
+        }
+    }
+
+    private ConceptGraphPipeline.Result analyzeFiles(List<SourceFile> files, boolean useWikipedia, Progress progress) {
+        if (isCancelled()) return null;
         List<String> skipped = new ArrayList<>();
 
         // 1. Текст из файлов; между файлами можно отменить
@@ -62,32 +99,34 @@ public class AnalysisService {
             if (cancelled.get()) {
                 return null;
             }
-            File file = files.get(i);
+            SourceFile source = files.get(i);
+            File file = source.file();
             try {
                 var parts = parser.parseSections(file.toPath());
                 if (parts.main().isBlank()) {
-                    skipped.add(file.getName() + ": нет основного текста");
+                    skipped.add(source.name() + ": нет основного текста");
                 } else {
-                    documents.add(new ConceptGraphPipeline.DocumentInput(file.getName(), file.getAbsolutePath(),
+                    documents.add(new ConceptGraphPipeline.DocumentInput(source.name(), source.storageKey(),
                             file.length(), parts.main(), parts.index(), parts.bibliography(), parts.pages(),
                             parts.hasIndex()));
                 }
             } catch (Exception e) {
-                skipped.add(file.getName() + ": ошибка чтения (" + e.getClass().getSimpleName() + ")");
+                skipped.add(source.name() + ": ошибка чтения (" + e.getClass().getSimpleName() + ")");
             }
             progress.textExtracted(i + 1, files.size());
         }
         if (isCancelled()) return null;
         skipped.forEach(progress::log);
-        if (documents.isEmpty()) throw new IllegalArgumentException("Нет документов с доступным текстом");
+        if (documents.isEmpty()) throw new NoReadableDocumentsException();
         progress.log("Текст извлечён: " + documents.size() + " док.");
 
         // 2. Понятия, типы, БД и связи
         progress.searchStarted();
         ConceptGraphPipeline pipeline = new ConceptGraphPipeline(
                 new OpenNlpEngine(),
-                new AppExceptionHandler(),
-                progress::log
+                exceptionHandler,
+                progress::log,
+                connections
         ).withCancellation(this::isCancelled).withMeaningSource(useWikipedia ? sources.get() : null);
         try {
             var result = pipeline.processAll(documents);
