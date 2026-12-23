@@ -3,6 +3,7 @@ package ru.conceptgraph.modules.aiandnlp.service;
 import ru.conceptgraph.core.errors.AppExceptionHandler;
 import ru.conceptgraph.modules.analytics.service.GraphBuilder;
 import ru.conceptgraph.modules.infrastructure.repository.ConceptRepository;
+import ru.conceptgraph.modules.infrastructure.repository.ConnectionPool;
 import ru.conceptgraph.shared.ConceptEntity;
 import ru.conceptgraph.shared.Edge;
 import ru.conceptgraph.shared.EntityType;
@@ -123,6 +124,7 @@ public class ConceptGraphPipeline {
     private final OpenNlpEngine nlpEngine;
     private final GraphBuilder graphBuilder = new GraphBuilder();
     private final AppExceptionHandler exceptionHandler;
+    private final ConceptRepository.ConnectionProvider connections;
     private final Consumer<String> log;
     private final PersonExtractor personExtractor = new PersonExtractor();
     private final DateExtractor dateExtractor = new DateExtractor();
@@ -144,9 +146,15 @@ public class ConceptGraphPipeline {
     public ConceptGraphPipeline(OpenNlpEngine nlpEngine,
                                 AppExceptionHandler exceptionHandler,
                                 Consumer<String> log) {
+        this(nlpEngine, exceptionHandler, log, ConnectionPool::getConnection);
+    }
+
+    ConceptGraphPipeline(OpenNlpEngine nlpEngine, AppExceptionHandler exceptionHandler,
+                         Consumer<String> log, ConceptRepository.ConnectionProvider connections) {
         this.nlpEngine = nlpEngine;
         this.exceptionHandler = exceptionHandler;
         this.log = log;
+        this.connections = connections;
     }
 
     /** Включает выбор значений омонимов (например, new WikipediaMeaningSource()); null — выключить */
@@ -589,7 +597,7 @@ public class ConceptGraphPipeline {
     private Persisted saveToDatabase(Map<String, Group> groups, List<DocumentInput> documents, List<Edge> edges) {
         if (documents.isEmpty()) return null;
         try {
-            return ConceptRepository.inTransaction(conn -> {
+            return ConceptRepository.inTransaction(connections, conn -> {
                 // Stable lock order for overlapping collections.
                 Map<String, Long> documentIds = new HashMap<>();
                 for (var doc : documents.stream().sorted(java.util.Comparator.comparing(DocumentInput::path)).toList()) {

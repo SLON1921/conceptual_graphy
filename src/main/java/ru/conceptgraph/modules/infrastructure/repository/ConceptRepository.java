@@ -126,8 +126,17 @@ public class ConceptRepository {
         T execute(Connection connection) throws SQLException;
     }
 
+    @FunctionalInterface
+    public interface ConnectionProvider {
+        Connection getConnection() throws SQLException;
+    }
+
     public static <T> T inTransaction(Transaction<T> operation) throws SQLException {
-        try (var connection = ConnectionPool.getConnection()) {
+        return inTransaction(ConnectionPool::getConnection, operation);
+    }
+
+    public static <T> T inTransaction(ConnectionProvider connections, Transaction<T> operation) throws SQLException {
+        try (var connection = connections.getConnection()) {
             connection.setAutoCommit(false);
             try {
                 T result = operation.execute(connection);
