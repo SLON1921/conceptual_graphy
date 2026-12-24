@@ -14,7 +14,11 @@ final class WordPositions {
     /**
      * Слово состоит из букв и цифр Unicode с комбинируемыми знаками и внутренними дефисами или апострофами.
      * «дата-центр» и «O’Connor» занимают по одному индексу, «А.В.» и «29.02» — по два.
-     * Смещения UTF-16 передаются по возрастанию. NO_WORD означает, что смещение не указывает на букву или цифру.
+     *
+     * @param text извлечённый основной текст, включая слова, не ставшие узлами
+     * @param sortedOffsets смещения UTF-16 в неубывающем порядке
+     * @param checkCancelled проверка отмены, вызываемая периодически во время сканирования
+     * @return индекс слова с нуля для каждого смещения, {@link #NO_WORD} вне начала буквы или цифры
      */
     static int[] indicesAt(String text, int[] sortedOffsets, Runnable checkCancelled) {
         int[] indices = new int[sortedOffsets.length];

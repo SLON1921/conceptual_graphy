@@ -31,6 +31,7 @@ public class TikaParserEngine implements FileParser {
     private static final Pattern HEADING = Pattern.compile(
             "(?imu)^\\h*(?:(предметный\\h+указатель|индекс)|список\\h+литературы|библиографический\\h+список)\\h*:?\\h*$");
 
+    /** Извлечённые разделы. Диапазоны физических страниц относятся к {@code main} и измеряются в UTF-16. */
     public record Sections(String main, String index, String bibliography, List<PageRange> pages, boolean hasIndex) {
         public Sections {
             pages = List.copyOf(pages);
@@ -72,7 +73,7 @@ public class TikaParserEngine implements FileParser {
         }
 
         List<PageRange> validated() {
-            // Tika 2.9.2 emits one top-level page div per physical page, including empty pages.
+            // Tika 2.9.2 выдаёт верхнеуровневый div для каждой физической страницы, включая пустые.
             Integer count = metadata.getInt(PagedText.N_PAGES);
             if (depth != 0 || count == null || pages.size() != count
                     || metadata.get(TikaCoreProperties.TIKA_META_EXCEPTION_WARNING) != null) {
@@ -119,6 +120,12 @@ public class TikaParserEngine implements FileParser {
         return parseSections(filePath).main();
     }
 
+    /**
+     * Извлекает текст через Apache Tika и сохраняет его исходные смещения до границы первого раздела.
+     * Физические страницы возвращаются для PDF, если разметка и метаданные согласованы.
+     *
+     * @throws Exception при ошибке чтения, разбора или несоответствии MIME для расширения PDF
+     */
     public Sections parseSections(Path filePath) throws Exception {
         AutoDetectParser parser = new AutoDetectParser();
         Metadata metadata = new Metadata();
@@ -138,6 +145,10 @@ public class TikaParserEngine implements FileParser {
         }
     }
 
+    /**
+     * Отделяет указатель и библиографию по известным заголовкам на отдельных строках.
+     * Основной текст — неизменённый префикс перед первым заголовком или весь текст при его отсутствии.
+     */
     public static Sections splitSections(String text) {
         return splitSections(text, List.of());
     }
@@ -157,7 +168,7 @@ public class TikaParserEngine implements FileParser {
             next = matcher.find();
             target.append(text, start, next ? matcher.start() : text.length());
         } while (next);
-        // Keep the physical numbering, even when a page has no main text left.
+        // Сохраняем физическую нумерацию страниц, включая страницы без основного текста.
         var mainPages = pages.stream().map(p -> new PageRange(
                 Math.min(p.start(), main.length()), Math.min(p.end(), main.length()))).toList();
         return new Sections(main, index.toString(), bibliography.toString(), mainPages, hasIndex);

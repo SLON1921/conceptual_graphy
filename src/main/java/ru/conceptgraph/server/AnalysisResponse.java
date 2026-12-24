@@ -6,11 +6,15 @@ import ru.conceptgraph.shared.EntityType;
 import java.util.List;
 import java.util.UUID;
 
+/** HTTP-представление графа одного загруженного документа после подтверждения записи. */
 public record AnalysisResponse(Document document, List<Node> nodes, List<GraphEdge> edges,
                                List<Occurrence> occurrences, Metrics metrics) {
+    /** Внешний UUID загрузки. Размер файла задан в байтах, длина основного текста — в единицах UTF-16. */
     public record Document(UUID id, String name, long sizeBytes, int textLength) {}
+    /** ID понятия сериализуется строкой. Диапазон первого вхождения в UTF-16 полуоткрытый. */
     public record Node(String id, String value, EntityType type, int startChar, int endChar, int frequency) {}
     public record GraphEdge(String id, String sourceId, String targetId, double weight, String label) {}
+    /** Позиция — смещение от начала извлечённого основного текста в единицах UTF-16. */
     public record Occurrence(UUID documentId, String nodeId, int position) {}
     public record Metrics(int nodeCount, int edgeCount, int occurrenceCount, int personCount, int dateCount) {}
 

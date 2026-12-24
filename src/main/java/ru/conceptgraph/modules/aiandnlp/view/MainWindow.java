@@ -507,6 +507,7 @@ public class MainWindow {
             int[] counts = new int[2];
             FolderEntry root = scanFolder(folder, counts);
             Platform.runLater(() -> {
+                // За время обхода могла быть открыта другая папка.
                 if (request != folderRequest) return;
                 currentFolder = folder;
                 fileTree.setRoot(root.toTree());
@@ -613,6 +614,10 @@ public class MainWindow {
         showCard(null);
     }
 
+    /**
+     * Запускается в потоке JavaFX. Список файлов, анализ и раскладка графа вычисляются
+     * в рабочем потоке, обновления интерфейса передаются через {@link Platform#runLater(Runnable)}.
+     */
     private void runAnalysis(String title, java.util.function.Supplier<List<File>> selection) {
         if (worker != null) return;
         clearResult();

@@ -14,12 +14,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
- * Анализ файлов без окна: текст из файлов, потом понятия, типы, БД и связи.
- * Здесь нет JavaFX: что показать на экране, решает окно через Progress.
+ * Общий сервис чтения файлов и построения графа для JavaFX и HTTP.
+ * Каждый запуск в окне и каждый HTTP-запрос получают свой экземпляр с флагом отмены.
  */
 public class AnalysisService {
 
-    /** Что окно хочет узнавать по ходу анализа. Методы вызываются из фонового потока. */
+    /** Уведомления вызываются в потоке, выполняющем анализ. Окно передаёт их в поток JavaFX. */
     public interface Progress {
         /** Из файла извлечён текст: done из total */
         void textExtracted(int done, int total);
@@ -41,6 +41,7 @@ public class AnalysisService {
         this(sources, ConnectionPool::getConnection, new AppExceptionHandler());
     }
 
+    /** Создаёт сервис одного запроса с поставщиком JDBC-соединений сервера. */
     public static AnalysisService forUploads(ConceptRepository.ConnectionProvider connections) {
         return new AnalysisService(() -> { throw new IllegalStateException("Wikipedia is unavailable for uploads"); },
                 connections, null);
@@ -55,7 +56,7 @@ public class AnalysisService {
 
     private final AtomicBoolean cancelled = new AtomicBoolean();
 
-    /** Попросить остановиться: анализ прервётся между файлами или после поиска понятий */
+    /** Запрашивает кооперативную остановку в очередной точке проверки флага. */
     public void cancel() {
         cancelled.set(true);
     }
@@ -67,7 +68,8 @@ public class AnalysisService {
     /**
      * Запускать в фоновом потоке: может идти долго.
      *
-     * @return результат или null, если анализ отменили
+     * @return результат или {@code null}, если анализ отменили
+     * @throws NoReadableDocumentsException если ни из одного файла не извлечён основной текст
      */
     public ConceptGraphPipeline.Result analyze(List<File> files, boolean useWikipedia, Progress progress) {
         if (isCancelled()) return null;
@@ -75,7 +77,12 @@ public class AnalysisService {
                 .map(f -> new SourceFile(f, f.getName(), f.getAbsolutePath())).toList(), useWikipedia, progress);
     }
 
-    /** Храним ключ загрузки в существующем documents.path, пока действует схема CG-12. */
+    /**
+     * Анализирует один временный файл без Wikipedia по общему пути анализа.
+     * Ключ {@code upload:<UUID>} хранится в {@code documents.path} и переживает удаление файла.
+     *
+     * @throws NoReadableDocumentsException если основной текст пуст или чтение завершилось ошибкой
+     */
     public ConceptGraphPipeline.Result analyzeUpload(Path file, String displayName, UUID id, Progress progress) {
         return analyzeFiles(List.of(new SourceFile(file.toFile(), displayName, "upload:" + id)), false, progress);
     }
@@ -120,7 +127,7 @@ public class AnalysisService {
         if (documents.isEmpty()) throw new NoReadableDocumentsException();
         progress.log("Текст извлечён: " + documents.size() + " док.");
 
-        // 2. Понятия, типы, БД и связи
+        // Оба входа передают извлечённые разделы в один конвейер.
         progress.searchStarted();
         ConceptGraphPipeline pipeline = new ConceptGraphPipeline(
                 new OpenNlpEngine(),

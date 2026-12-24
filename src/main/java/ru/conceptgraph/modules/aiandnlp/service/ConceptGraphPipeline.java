@@ -22,17 +22,15 @@ import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 
 /**
- * Общий конвейер анализа документов для консольной версии и окна:
- * люди, даты и существительные -> омонимы (Википедия) -> тип (словари) -> рёбра графа -> БД.
- *
- * <p>Рёбра строит {@link GraphBuilder} Вани (модуль analytics) по расстоянию между словами в тексте.</p>
+ * Общий конвейер JavaFX и HTTP. Из извлечённого текста получает понятия, имена и даты,
+ * при включённой Wikipedia уточняет значения и строит рёбра по расстоянию между словами.
  *
  * <p>Понятия склеиваются по всем документам сразу: одно слово в разных падежах и в разных
  * файлах — один узел графа.</p>
  */
 public class ConceptGraphPipeline {
 
-    /** Документ на вход: имя, путь, размер файла в байтах и извлечённый текст */
+    /** Вход конвейера. {@code path} — ключ хранения, {@code size} — размер файла в байтах. */
     public record DocumentInput(String name, String path, long size, String text, String index, String bibliography,
                                 List<PageRange> pages, boolean hasIndex) {
         public DocumentInput {
@@ -67,7 +65,7 @@ public class ConceptGraphPipeline {
      * @param dates       все найденные даты
      * @param errors      ошибки этого запуска (БД, Википедия, построение рёбер)
      * @param stageMillis время по этапам, мс
-     * @param savedToDb   true — ID из PostgreSQL; false — база недоступна, ID локальные (1..n)
+     * @param savedToDb   true при подтверждённой записи с ID из PostgreSQL, иначе ID локальные (1..n)
      * @param inputs      сами документы с текстом (нужны смысловому графу)
      * @param mentions    все вхождения понятий: где именно в тексте стоит каждое
      */
@@ -99,7 +97,7 @@ public class ConceptGraphPipeline {
         }
     }
 
-    /** Вхождение узла в документ: номер документа в inputs и позиция первого символа */
+    /** Вхождение узла. {@code doc} — индекс в inputs, {@code start} — смещение UTF-16 в основном тексте. */
     public record NodeMention(long nodeId, int doc, int start) {
     }
 
@@ -167,6 +165,13 @@ public class ConceptGraphPipeline {
         return processAll(List.of(new DocumentInput(name, path, size, text)));
     }
 
+    /**
+     * Вычисляет граф в памяти, затем сохраняет документы, понятия, вхождения и рёбра
+     * одной транзакцией. При ошибке JDBC возвращает граф с локальными ID.
+     * Кэш выбранных статей обновляется после подтверждения записи графа.
+     *
+     * @throws CancellationException при обнаружении сигнала отмены
+     */
     public synchronized Result processAll(List<DocumentInput> documents) {
         Instant selectedAt = Instant.now();
         var counts = new WikipediaRecognition.Counts();
@@ -598,7 +603,7 @@ public class ConceptGraphPipeline {
         if (documents.isEmpty()) return null;
         try {
             return ConceptRepository.inTransaction(connections, conn -> {
-                // Stable lock order for overlapping collections.
+                // Сортировка документов и понятий задаёт общий порядок блокировок для пересекающихся наборов.
                 Map<String, Long> documentIds = new HashMap<>();
                 for (var doc : documents.stream().sorted(java.util.Comparator.comparing(DocumentInput::path)).toList()) {
                     checkCancelled();

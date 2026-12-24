@@ -41,6 +41,13 @@ public class AnalysisController {
         this.uploadDirectory = uploadDirectory.toAbsolutePath();
     }
 
+    /**
+     * Синхронно анализирует непустую multipart-часть {@code file} в формате HTML или PDF.
+     * Возвращает граф после подтверждения транзакции. Для каждой прошедшей проверку
+     * загрузки создаётся новый ключ документа, даже если содержимое уже загружалось.
+     *
+     * @throws IOException при сбое работы с временным файлом
+     */
     @PostMapping(path = "/api/analyses", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public AnalysisResponse analyze(@RequestParam("file") MultipartFile file) throws IOException {
         if (file.isEmpty()) {
@@ -53,6 +60,7 @@ public class AnalysisController {
             case "pdf" -> Set.of("application/pdf");
             default -> throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Допустимы HTML и PDF");
         };
+        // Расширение задаёт допустимые MIME-типы. Tika проверяет байты независимо от заголовка части.
         Path temporaryFile = Files.createTempFile(uploadDirectory, "conceptgraph-upload-", "." + extension);
         try {
             file.transferTo(temporaryFile);
@@ -63,6 +71,7 @@ public class AnalysisController {
                 }
             }
             UUID id = UUID.randomUUID();
+            // Ссылка на метод позволяет взять соединение из пула при записи графа.
             var result = AnalysisService.forUploads(dataSource::getConnection)
                     .analyzeUpload(temporaryFile, name, id, PROGRESS);
             if (result == null || !result.savedToDb()) {
@@ -71,6 +80,7 @@ public class AnalysisController {
             }
             return AnalysisResponse.from(id, result);
         } finally {
+            // Имя для отображения и ключ документа не зависят от пути временной копии.
             Files.deleteIfExists(temporaryFile);
         }
     }

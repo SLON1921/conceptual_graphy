@@ -47,6 +47,10 @@ public final class WikiCacheRepository {
         }
     }
 
+    /**
+     * Возвращает самые свежие подробности по URL с момента {@code cutoff} включительно
+     * или {@code null} при промахе. Одна статья может быть сохранена для нескольких понятий.
+     */
     static WikiData findDetails(String url, Instant cutoff) throws SQLException {
         String sql = """
                 SELECT links_count, words_count, external_urls, external_urls_count, details_fetched_at

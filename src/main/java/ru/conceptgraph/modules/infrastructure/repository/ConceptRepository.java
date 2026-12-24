@@ -18,10 +18,10 @@ import java.util.List;
 public class ConceptRepository {
     /**
      * Сохраняет метаданные обрабатываемого файла в таблицу 'documents'.
-     * При обнаружении дубликата пути (path) обновляет метку времени парсинга.
+     * При совпадении ключа обновляет имя, размер и время разбора, сохраняя ID.
      *
      * @param name Название файла с расширением (например, "report.pdf").
-     * @param path Абсолютный уникальный путь к файлу на жестком диске.
+     * @param path Уникальный ключ документа: нормализованный путь JavaFX или {@code upload:<UUID>}.
      * @param size Физический размер файла в байтах.
      * @return Сгенерированный или существующий числовой ID документа (первичный ключ).
      * @throws SQLException Если произошло критическое падение сессии или структуры БД.
@@ -54,7 +54,7 @@ public class ConceptRepository {
     /**
      * Сохраняет уникальный очищенный термин в справочник понятий 'concepts'.
      * Автоматически мапит Java Enum на тип concept_type внутри PostgreSQL.
-     * В случае дубликата слова возвращает ID ранее созданной записи.
+     * При совпадении значения обновляет тип и возвращает ID существующей записи.
      *
      * @param value Очищенное слово (понятие), найденное в тексте.
      * @param type Категория сущности, ограниченная строгим перечислением Java.
@@ -91,7 +91,7 @@ public class ConceptRepository {
      *
      * @param documentId Числовой ID документа из таблицы 'documents'.
      * @param conceptId Числовой ID слова из справочника 'concepts'.
-     * @param position Символьное смещение (количество знаков) от начала файла.
+     * @param position Смещение от начала извлечённого основного текста в единицах UTF-16.
      * @throws SQLException При падении сетевого соединения с PostgreSQL.
      */
     public static void saveOccurrences(Long documentId, Long conceptId, int position) throws SQLException {
@@ -128,6 +128,7 @@ public class ConceptRepository {
 
     @FunctionalInterface
     public interface ConnectionProvider {
+        /** Выдаёт соединение по запросу репозитория. Закрывает его вызывающая сторона. */
         Connection getConnection() throws SQLException;
     }
 
@@ -135,6 +136,15 @@ public class ConceptRepository {
         return inTransaction(ConnectionPool::getConnection, operation);
     }
 
+    /**
+     * Берёт одно соединение перед callback и закрывает после завершения транзакции.
+     * Callback использует его для всех связанных записей. Результат возвращается после commit.
+     * При сбое callback или commit выполняется попытка rollback, ошибка отката добавляется к исходной.
+     *
+     * @param connections поставщик соединения с PostgreSQL
+     * @param operation операции над общим соединением без автоматической фиксации
+     * @throws SQLException при ошибке JDBC
+     */
     public static <T> T inTransaction(ConnectionProvider connections, Transaction<T> operation) throws SQLException {
         try (var connection = connections.getConnection()) {
             connection.setAutoCommit(false);
@@ -154,9 +164,9 @@ public class ConceptRepository {
     }
 
     /**
-     * Пакетное (Batch) сохранение рассчитанных ребер понятийного графа Вани.
-     * Открывает ручную ACID-транзакцию, изолируя сеть от пошаговых дисковых микро-записей.
-     * При совпадении ребер перезаписывает старый семантический вес актуальным усиленным значением.
+     * Пакетно записывает рёбра в отдельной транзакции.
+     * При совпадении пары ID обновляет вес. При сохранении целого графа используется
+     * перегрузка с соединением из общей транзакции.
      *
      * @param edges Список параметризованных объектов-рекордов ребер графа связей.
      * @throws SQLException При падении транзакции (автоматически вызывает rollback).

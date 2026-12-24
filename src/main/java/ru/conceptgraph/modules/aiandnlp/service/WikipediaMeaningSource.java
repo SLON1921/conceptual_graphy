@@ -24,7 +24,10 @@ import java.util.function.Supplier;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-/** Источник на один анализ. Сохраняет набор кандидатов, выбор выполняет резолвер. */
+/**
+ * Источник на один анализ. Кандидаты по термину и подробности по URL имеют отдельные кэши.
+ * При отсутствии свежей записи в PostgreSQL используется HTTP, если бюджет и состояние источника это допускают.
+ */
 public class WikipediaMeaningSource implements MeaningSource {
     static final Duration CACHE_TTL = Duration.ofHours(24);
     private static final int SEARCH_VERSION = 1;
@@ -85,6 +88,7 @@ public class WikipediaMeaningSource implements MeaningSource {
         }
         searchMisses++;
         SearchResponse found = request(() -> parse(client.search(term)));
+        // Частичный или пустой ответ не закрепляем между запусками.
         if (cacheableKey && found.complete() && !found.candidates().isEmpty()) {
             String payload = encode(found.candidates());
             if (payload.getBytes(UTF_8).length <= WikiCacheRepository.MAX_SEARCH_BYTES) {
@@ -102,6 +106,7 @@ public class WikipediaMeaningSource implements MeaningSource {
         return "wiki-search:v" + SEARCH_VERSION + ":" + client.sourceNamespace() + ":" + WikipediaClient.queryTerm(term);
     }
 
+    /** Возвращает подробности по URL. Привязку выбранной статьи к понятию сохраняет конвейер. */
     @Override public WikiData details(HomonymResolver.Meaning meaning) {
         return details.computeIfAbsent(meaning.url(), url -> {
             try {

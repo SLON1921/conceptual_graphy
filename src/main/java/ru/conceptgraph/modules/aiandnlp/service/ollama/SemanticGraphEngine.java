@@ -103,7 +103,10 @@ public class SemanticGraphEngine {
     /**
      * Строит смысловые рёбра по всем документам результата. Долго: запускать в фоновом потоке.
      *
-     * @return рёбра с весом 0..1 (как у графа Вани), или null, если отменили
+     * @param result результат анализа с исходным текстом и разрешёнными узлами
+     * @param progress уведомления из потока, выполняющего запросы
+     * @return рёбра с весом до 1 или {@code null} при отмене
+     * @throws IllegalStateException при сбое запроса или непригодном ответе модели
      */
     public List<Edge> build(ConceptGraphPipeline.Result result, Progress progress) {
         if (isCancelled()) return null;
@@ -232,7 +235,7 @@ public class SemanticGraphEngine {
         return p.toString();
     }
 
-    /** Один запрос к Ollama; format=json заставляет модель отвечать корректным JSON */
+    /** Запрашивает JSON у Ollama. Из оборванного ответа извлекает целые пары для последующей проверки. */
     private JsonObject ask(String prompt) throws IOException, InterruptedException {
         JsonObject options = new JsonObject();
         options.addProperty("temperature", 0);

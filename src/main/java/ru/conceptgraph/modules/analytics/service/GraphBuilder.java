@@ -11,11 +11,13 @@ public class GraphBuilder {
     public record OccurrenceInfo(Long conceptId, int wordIndex) {}
 
     /**
-     * Построение списка ребер графа для конкретного документа.
+     * Суммирует вклады пар вхождений внутри одного документа. Вклад равен {@code 1 / (1 + distance)}
+     * и усиливается, если оба понятия подтверждены указателем. Конвейер нормализует веса
+     * после суммирования по документам, чтобы сохранить общий масштаб.
      *
      * @param documentId         ID обрабатываемого документа
      * @param occurrences        Список всех вхождений понятий в данном документе
-     * @param wordThresholdN     Пороговое значение расстояния в словах (N), в пределах которого создается связь
+     * @param wordThresholdN     Максимальная разность индексов слов включительно, допускается расстояние ноль
      * @param indexConceptIds    Набор ID понятий, которые были одновременно обнаружены в вырезанном «Предметном указателе»
      * @param boostFactor        Коэффициент динамического усиления веса (например, 1.5 или 2.0) для элементов из предметного указателя
      * @return Список построенных и взвешенных ребер графа
@@ -37,7 +39,7 @@ public class GraphBuilder {
         // Ключ: уникальный идентификатор пары (комбинация меньшего и большего ID)
         Map<String, EdgeAccumulator> edgeMap = new HashMap<>();
 
-        // 2. Алгоритм скользящего окна / попарного сравнения
+        // После выхода за порог все следующие позиции для occA тоже будут за окном.
         for (int i = 0; i < sortedOccurrences.size(); i++) {
             OccurrenceInfo occA = sortedOccurrences.get(i);
 
@@ -61,7 +63,6 @@ public class GraphBuilder {
             }
         }
 
-        // Convert the accumulated pairs into final shared Edge records
         List<Edge> finalEdges = new ArrayList<>();
         for (EdgeAccumulator acc : edgeMap.values()) {
             finalEdges.add(new Edge(acc.sourceId, acc.targetId, acc.totalWeight));
