@@ -6,11 +6,11 @@ ConceptGraph помогает исследователям и аналитика
 
 ### Понятийный граф
 
-![Понятийный граф](docs/images/concept-graph.png)
+![Понятийный граф](images/concept-graph.png)
 
 ### REST API
 
-![Ответ REST API](docs/images/rest-api.png)
+![Ответ REST API](images/rest-api.png)
 
 ## Команда и распределение ответственности
 
